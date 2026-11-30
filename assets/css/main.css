@@ -708,7 +708,7 @@ article.prose blockquote, .quoteblock blockquote {
 }
 
 /* --------------------------------------------------------------------------
-   Tables, images, block titles, TOC (Asciidoctor)
+   Tables, images, block titles (Asciidoctor)
    -------------------------------------------------------------------------- */
 table { border-collapse: collapse; border-spacing: 0; }
 .colist table td, .admonitionblock table td { border: 0; }
@@ -747,22 +747,39 @@ table.tableblock > .title, .verseblock > .title, .videoblock > .title,
 .image-border > div > img, .imageblock.image-border img { box-shadow: 0 10px 30px -18px rgba(19,32,47,.5); border: 1px solid var(--hairline); }
 img.align-left, .imageblock.text-left > div > img { margin: 10px auto 10px 10px; }
 
-#toc {
-  background: var(--card);
-  border: 1px solid var(--hairline); border-radius: 14px;
-  padding: 1.1rem 1.4rem;
-  font-size: .92rem;
+/* "On this page" rail beside long posts (filled by main.js). The article stays
+   centred; the rail sits in the right margin and only shows when there's room. */
+.post-body { position: relative; }
+.toc-rail { display: none; }
+@media (min-width: 1300px) {
+  .toc-rail:not([hidden]) {
+    display: block;
+    position: absolute; top: 0; bottom: 0;
+    left: calc(50% + 370px + 2rem);
+    width: 220px;
+  }
 }
-#toctitle {
+.toc-rail-inner {
+  position: sticky; top: 6rem;
+  max-height: calc(100vh - 8rem); overflow-y: auto;
+  padding-top: .35rem;
+  font-size: .84rem; line-height: 1.4;
+}
+.toc-rail-title {
   font-family: var(--mono); font-size: .68rem; letter-spacing: .14em; text-transform: uppercase;
-  color: var(--copper-ink); font-style: normal;
-  margin-bottom: .5rem; display: block;
+  color: var(--copper-ink); margin-bottom: .7rem;
 }
-.toc ul { list-style: none; padding-left: 0; }
-.toc ul ul { padding-left: 1.1rem; }
-.toc ul li { margin: .25rem 0; }
-.toc a { text-decoration: none; color: var(--ink-soft); }
-.toc a:hover { color: var(--copper-ink); }
+.toc-rail ul { list-style: none; border-left: 1px solid var(--hairline); }
+.toc-rail li a {
+  display: block; padding: .28rem 0 .28rem .9rem; margin-left: -1px;
+  border-left: 2px solid transparent;
+  color: var(--ink-soft); text-decoration: none;
+  transition: color .15s, border-color .15s;
+}
+.toc-rail li.level-3 a { padding-left: 1.8rem; font-size: .8rem; }
+.toc-rail li.level-4 a { padding-left: 2.7rem; font-size: .8rem; }
+.toc-rail li a:hover { color: var(--ink); }
+.toc-rail li a.active { color: var(--copper-ink); border-left-color: var(--copper); font-weight: 600; }
 
 /* --------------------------------------------------------------------------
    Prev / next post cards

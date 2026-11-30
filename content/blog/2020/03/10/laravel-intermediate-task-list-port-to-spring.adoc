@@ -6,7 +6,6 @@ tags: ["thymeleaf", "spring-boot", "laravel"]
 ---
 :imagesdir: /images
 :icons: font
-:toc: macro
 :numbered:
 :table-caption!:
 
@@ -15,8 +14,6 @@ Their docs have https://laravel.com/docs/5.2/quickstart-intermediate[a nice tuto
 This blog post basically mirrors that tutorial but shows how to build the same web application using https://spring.io/projects/spring-boot[Spring Boot] and https://www.thymeleaf.org/[Thymeleaf].
 
 <!--more-->
-
-toc::[]
 
 == Installation
 

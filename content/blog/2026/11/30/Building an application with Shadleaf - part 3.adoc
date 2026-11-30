@@ -5,6 +5,7 @@ draft: false
 tags: ["thymeleaf", "spring-boot"]
 keywords: []
 description: "Part 3 of the Shadleaf component library tutorial showing forms with server-side validation"
+toclevels: 1
 ---
 :imagesdir: /images
 :icons: font

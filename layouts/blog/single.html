@@ -18,9 +18,19 @@
     {{ partial "book-ad.html" . }}
 </div>
 
-<article class="prose prose-frame" data-pagefind-body>
-    {{ .Content }}
-</article>
+<div class="post-body">
+    <article class="prose prose-frame" data-pagefind-body>
+        {{ .Content }}
+    </article>
+    {{- /* Filled by main.js on wide screens when the post has enough sections.
+           Front matter: `toc: false|true` overrides that; `toclevels: 1|2|3` sets the depth (default 2) */}}
+    <aside class="toc-rail"{{ if isset .Params "toc" }} data-toc="{{ .Params.toc }}"{{ end }}{{ with .Params.toclevels }} data-toc-levels="{{ . }}"{{ end }} hidden>
+        <nav class="toc-rail-inner" aria-labelledby="toc-rail-title">
+            <p class="toc-rail-title" id="toc-rail-title">On this page</p>
+            <ul></ul>
+        </nav>
+    </aside>
+</div>
 
 <div class="prose-frame">
     {{- $related := first 2 (.Site.RegularPages.Related .) }}

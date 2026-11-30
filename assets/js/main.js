@@ -7,6 +7,59 @@ if (progressBar) {
   }, { passive: true });
 }
 
+// "On this page" rail for long posts (shown on wide screens via CSS)
+const tocRail = document.querySelector('.toc-rail');
+if (tocRail && tocRail.dataset.toc !== 'false') {
+  const MIN_SECTIONS = 4;
+  // toclevels: 1 = h2 only, 2 = h2 + h3 (default), 3 = down to h4
+  const levels = Math.min(Math.max(parseInt(tocRail.dataset.tocLevels, 10) || 2, 1), 3);
+  const selector = ['h2', 'h3', 'h4'].slice(0, levels).map(h => `article.prose ${h}[id]`).join(', ');
+  const headings = [...document.querySelectorAll(selector)];
+  const sections = headings.filter(h => h.tagName === 'H2').length;
+  if (sections >= MIN_SECTIONS || (tocRail.dataset.toc === 'true' && headings.length)) {
+    const list = tocRail.querySelector('ul');
+    const links = new Map();
+    headings.forEach(h => {
+      const li = document.createElement('li');
+      li.className = 'level-' + (h.tagName[1] - 1);
+      const a = document.createElement('a');
+      a.href = '#' + h.id;
+      a.textContent = h.textContent.trim();
+      li.appendChild(a);
+      list.appendChild(li);
+      links.set(h, a);
+    });
+    tocRail.hidden = false;
+
+    // Highlight the last heading that has scrolled past the top of the viewport
+    let current = null;
+    const setActive = () => {
+      const line = 120;
+      let active = headings[0];
+      for (const h of headings) {
+        if (h.getBoundingClientRect().top <= line) active = h; else break;
+      }
+      if (active === current) return;
+      if (current) links.get(current).classList.remove('active');
+      links.get(active).classList.add('active');
+      // Keep the active link visible when the rail itself scrolls (very long posts)
+      const nav = tocRail.querySelector('.toc-rail-inner');
+      const link = links.get(active);
+      if (link.offsetTop < nav.scrollTop || link.offsetTop + link.offsetHeight > nav.scrollTop + nav.clientHeight) {
+        nav.scrollTop = link.offsetTop - nav.clientHeight / 2;
+      }
+      current = active;
+    };
+    let ticking = false;
+    addEventListener('scroll', () => {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => { setActive(); ticking = false; });
+    }, { passive: true });
+    setActive();
+  }
+}
+
 // Images that link to an image file open full screen (fslightbox, loaded after this script)
 document.querySelectorAll('.imageblock a.image').forEach(a => {
   if (/\.(png|jpe?g|gif|webp|svg)$/i.test(a.getAttribute('href'))) a.dataset.fslightbox = 'images';
