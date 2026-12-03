@@ -48,6 +48,8 @@ Shadleaf 1.2.0 also has a new component called item.
 .Some examples of the item component
 image::2026/12/shadleaf-1.2-03.webp[link=/images/2026/12/shadleaf-1.2-03.webp]
 
+See https://github.com/wimdeblauwe/shadleaf/releases/tag/1.2.0[1.2.0 release notes] for all details on the release, including the new https://shadleaf.dev/1.2.0/components/code-block/[Code block] and https://shadleaf.dev/1.2.0/components/progress/[Progress] components.
+
 This blog post shows how far we can take the customization of an application built with Shadleaf.
 
 == The adjustability ladder
