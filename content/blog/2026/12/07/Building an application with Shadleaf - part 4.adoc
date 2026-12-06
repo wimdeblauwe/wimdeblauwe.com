@@ -1,19 +1,18 @@
 ---
 title: "Building an application with Shadleaf - part 4"
 date: 2026-12-07
-draft: true
+draft: false
 tags: ["thymeleaf", "spring-boot", "htmx"]
 keywords: []
 description: "Part 4 of the Shadleaf component library tutorial showing a live table of expenses with htmx"
 ---
 :imagesdir: /images
 :icons: font
-:toc: macro
 :table-caption!:
 :2c: ::
 :underscore: _
 
-In part 3 of Building an application with Shadleaf, we built the form to create and edit an expense.
+In https://www.wimdeblauwe.com/blog/2026/11/30/building-an-application-with-shadleaf---part-3/[part 3] of _Building an application with Shadleaf_, we built the form to create and edit an expense.
 In this part, we will use https://four.htmx.org/[htmx] to make the expenses page feel like a single-page application, while the server still renders all the HTML.
 
 <!--more-->
@@ -21,7 +20,7 @@ In this part, we will use https://four.htmx.org/[htmx] to make the expenses page
 We start by boosting the whole application, so following a link or posting a form no longer reloads the page.
 After that, we add a search field and filters above the table of expenses.
 The table updates while the user types, and sorting and paging swap only the table.
-Through all of it, the URL stays in step for bookmarks and the back button.
+Through all of it, the URL updates in lock-step for bookmarks and the back button.
 
 == Boosting the whole application
 
@@ -335,8 +334,8 @@ While that adds an option with an empty value, it hides that option from the lis
 After that, the user would not be able to go back to all categories.
 <.> A date picker with two date inputs is a date range. Each input submits its own parameter, `from` and `to`, which match the record components of `ExpenseSearchFormData`.
 
-The form does not use `th:object` and `th:field`, but sets the `name` and the value of each control.
-This keeps the form independent of how Spring reads the properties of a record.
+Unlike the expense form in part 3, this form does not use `th:object` and `th:field`.
+A search form has no validation errors to show, so setting the `name` and the current value of each control is all it needs.
 
 The controller also adds the statuses to the model, like it already does for the categories:
 
@@ -723,14 +722,14 @@ The server response replaces `#expenses-results` with a new `<div>`, which does 
 
 TIP: To see the indicators locally, throttle the network in the developer tools of the browser, for example with the "Slow 4G" preset in Chrome.
 
+.In flight search request
 image::2026/12/shadleaf-part-04-05-loading-indicator.webp[link=/images/2026/12/shadleaf-part-04-05-loading-indicator.webp]
 
 
 == No results versus no expenses yet
 
 Earlier in this post, we saw that a search that finds nothing shows "No expenses yet", with a button to add the first expense.
-That is the empty state from part 2, for a user who has no expenses at all.
-It is the wrong message after a search: the user has expenses, just none that match.
+This is not what we want to show to our users if there are expenses, but the current search just does not have any to show.
 
 The two cases need a different empty state:
 

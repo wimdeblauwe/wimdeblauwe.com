@@ -776,8 +776,25 @@ img.align-left, .imageblock.text-left > div > img { margin: 10px auto 10px 10px;
   color: var(--ink-soft); text-decoration: none;
   transition: color .15s, border-color .15s;
 }
-.toc-rail li.level-3 a { padding-left: 1.8rem; font-size: .8rem; }
-.toc-rail li.level-4 a { padding-left: 2.7rem; font-size: .8rem; }
+
+.toc-rail li.level-2 a {
+  padding-left: 1.8rem;
+  font-size: .8rem;
+  color: color-mix(in oklab, var(--ink-soft) 75%, white);
+}
+
+.toc-rail li.level-3 a {
+  padding-left: 1.8rem;
+  font-size: .8rem;
+  color: color-mix(in oklab, var(--ink-soft) 75%, white);
+}
+
+.toc-rail li.level-4 a {
+  padding-left: 2.7rem;
+  font-size: .8rem;
+  color: color-mix(in oklab, var(--ink-soft) 75%, white);
+}
+
 .toc-rail li a:hover { color: var(--ink); }
 .toc-rail li a.active { color: var(--copper-ink); border-left-color: var(--copper); font-weight: 600; }
 
@@ -1273,7 +1290,6 @@ h3.summary a:hover { color: var(--copper); }
    (Rouge 4.1+ replaced it with GitHub Primer colours). Generated with
    Rouge::Themes::Github.render(scope: "pre.rouge"). Requires rouge-css=class
    in config.toml. */
-4.0.0
 pre.rouge table td { padding: 5px; }
 pre.rouge table pre { margin: 0; }
 pre.rouge .cm {
