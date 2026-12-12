@@ -1,0 +1,966 @@
+---
+title: "Building an application with Shadleaf - part 6"
+date: 2026-12-21
+draft: true
+tags: ["thymeleaf", "spring-boot", "htmx", "spring-security"]
+keywords: []
+description: "Part 6 of the Shadleaf component library tutorial showing how to add users and roles with Spring Security: a login page, the user menu, navigation by role and an owner for each expense"
+---
+:imagesdir: /images
+:icons: font
+:table-caption!:
+:2c: ::
+:underscore: _
+
+In https://www.wimdeblauwe.com/blog/2026/12/14/building-an-application-with-shadleaf---part-5/[part 5] of _Building an application with Shadleaf_, we made it possible to edit and delete expenses without leaving the list.
+Up to now, anybody who opens Spendleaf sees all expenses, and can change all of them.
+In this part, we add users and roles with Spring Security: employees sign in, see only their own expenses, and submit them for approval.
+
+<!--more-->
+
+We start with a login page and a menu for the signed-in user in the sidebar.
+Next, the sidebar only shows the Approvals page to managers, with an access denied page for everybody else.
+Finally, each expense gets an owner, who can submit it for approval.
+
+== Adding Spring Security
+
+We add the Spring Security starter to the `pom.xml`, together with the Thymeleaf extras for Spring Security:
+
+[source,xml]
+.pom.xml
+----
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-security</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.thymeleaf.extras</groupId>
+    <artifactId>thymeleaf-extras-springsecurity6</artifactId> <!--.-->
+</dependency>
+----
+<.> Despite the `6` in the name, this is also the version to use with Spring Security 7, which Spring Boot 4 uses.
+
+For the tests, we also add the test starter:
+
+[source,xml]
+.pom.xml
+----
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-security-test</artifactId>
+    <scope>test</scope>
+</dependency>
+----
+
+The application is secured as soon as we add the security starter.
+However, there is only a single user with a random generated password.
+Moreover, the login page does not look like it belongs with our application at all.
+
+== The security configuration
+
+We put the configuration in a new `infrastructure.security` package:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/infrastructure/security/SecurityConfiguration.java
+----
+@Configuration
+class SecurityConfiguration {
+
+    @Bean
+    SecurityFilterChain securityFilterChain(HttpSecurity http) {
+        http.authorizeHttpRequests(auth -> auth
+                        .requestMatchers("/shadleaf/**", "/webjars/**", "/assets/**").permitAll() //<.>
+                        .anyRequest().authenticated()) //<.>
+                .formLogin(login -> login.loginPage("/login").permitAll()) //<.>
+                .logout(logout -> logout.permitAll()); //<.>
+        return http.build();
+    }
+
+    @Bean
+    UserDetailsService userDetailsService() { //<.>
+        return new InMemoryUserDetailsManager(
+                User.withUsername("alice").password("{noop}alice").roles("EMPLOYEE").build(),
+                User.withUsername("bob").password("{noop}bob").roles("EMPLOYEE").build(),
+                User.withUsername("carol").password("{noop}carol").roles("EMPLOYEE", "MANAGER").build());
+    }
+}
+----
+<.> The login page is shown before anybody is signed in, so the files it needs must be available without signing in: Shadleaf's CSS and JavaScript under `/shadleaf/`, htmx from the WebJar, and the CSS and JavaScript of the application that the Vite build puts under `/assets/`.
+<.> Every other page needs a signed-in user.
+<.> Use our own login page at `/login`, and allow everybody to see it.
+<.> After signing out, Spring Security sends the user to `/login?logout`. `formLogin(...).permitAll()` does not cover that address, so without this line, the user ends up on the login page without the message that they signed out.
+
+If you forget the first line, the login page still shows, but without any styling.
+The browser is not allowed to load the CSS, because the request for it is redirected to the login page as well.
+
+=== The users
+
+To keep the focus on the user interface, the users are in memory: two employees and a manager.
+A manager has the `EMPLOYEE` role as well, as managers also have expenses of their own.
+
+The `{noop}` prefix tells Spring Security that the password is stored as plain text, which is fine for a demo, but never for a real application.
+In a real application, the users come from a database, from LDAP, or from an identity provider like Keycloak through OAuth2.
+The https://shadleaf.dev/current/guides/oauth2/[OAuth2 guide] of Shadleaf shows how to set that up.
+
+== A login page
+
+The login page needs a controller that returns the template:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/infrastructure/security/LoginController.java
+----
+@Controller
+@RequestMapping("/login")
+class LoginController {
+    @GetMapping
+    public String login() {
+        return "login";
+    }
+}
+----
+
+We only need the `GET`.
+Spring Security handles the `POST` of the form itself.
+
+=== The assets as a fragment
+
+The login page does not use the layout with the sidebar, but it does need the same CSS and JavaScript.
+So we turn the assets in the `<head>` of the layout into a fragment of their own:
+
+[source,html]
+.src/main/resources/templates/layout/main.html
+----
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title th:text="|${pageTitle} - Spendleaf|">Spendleaf</title>
+    <th:block th:fragment="assets">
+        <th:block th:replace="~{sl/layout :: theme-script}"></th:block>
+        <th:block th:replace="~{sl/layout :: assets}"></th:block>
+        <vite:client></vite:client>
+        <vite:vite>
+            <vite:entry value="/css/application.css"></vite:entry>
+            <vite:entry value="/js/application.js"></vite:entry>
+        </vite:vite>
+        <script defer th:src="@{/webjars/htmx.org/dist/htmx.min.js}"></script>
+    </th:block>
+</head>
+----
+
+=== The page
+
+The login page shows the form in a https://shadleaf.dev/current/components/card/[card] in the middle of the screen:
+
+[source,html]
+.src/main/resources/templates/login.html
+----
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org" xmlns:sl="https://shadleaf.dev/sl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Sign in - Spendleaf</title>
+    <th:block th:replace="~{layout/main :: assets}"></th:block> <!--.-->
+</head>
+<body>
+<main class="grid min-h-svh place-items-center p-4">
+    <div class="flex w-full max-w-sm flex-col gap-6">
+        <div class="flex items-center justify-center gap-2 font-semibold">
+            <span class="grid size-8 place-items-center rounded-md bg-primary text-primary-foreground">
+                <sl:icon name="leaf" size="16"/>
+            </span>
+            Spendleaf
+        </div>
+        <sl:card>
+            <sl:card-header>
+                <sl:card-title level="1">Sign in</sl:card-title>
+            </sl:card-header>
+            <sl:card-content>
+                <form method="post" th:action="@{/login}"> <!--.-->
+                    <sl:field-group>
+                        <sl:alert variant="destructive" th:if="${param.error}"> <!--.-->
+                            <sl:icon name="circle-alert"/>
+                            <sl:alert-title>Sign in failed</sl:alert-title>
+                            <sl:alert-description>The username or password is not correct.</sl:alert-description>
+                        </sl:alert>
+                        <sl:alert th:if="${param.logout}">
+                            <sl:icon name="circle-check"/>
+                            <sl:alert-title>You are signed out</sl:alert-title>
+                        </sl:alert>
+                        <sl:field for="username"> <!--.-->
+                            <sl:field-label>Username</sl:field-label>
+                            <sl:input name="username" autocomplete="username" required autofocus/>
+                        </sl:field>
+                        <sl:field for="password">
+                            <sl:field-label>Password</sl:field-label>
+                            <sl:input type="password" name="password" autocomplete="current-password" required/>
+                        </sl:field>
+                        <sl:button type="submit">Sign in</sl:button>
+                    </sl:field-group>
+                </form>
+            </sl:card-content>
+        </sl:card>
+        <p class="text-center text-sm text-muted-foreground"> <!--.-->
+            Demo users: <strong>alice</strong> and <strong>bob</strong> are employees,
+            <strong>carol</strong> is a manager. The password is the same as the username.
+        </p>
+    </div>
+</main>
+</body>
+</html>
+----
+<.> The same CSS and JavaScript as all other pages, through the new fragment.
+<.> Because of `th:action`, Thymeleaf adds a hidden input with the CSRF token to the form. Without it, Spring Security refuses the `POST`.
+<.> After a failed attempt, Spring Security redirects to `/login?error`. `${param.error}` is only there in that case, so the https://shadleaf.dev/current/components/alert/[alert] only shows then. The same goes for `/login?logout` after signing out.
+<.> In part 3, `th:field` gave each field the name and id of its property. There is no form object here: Spring Security reads the `username` and `password` parameters itself. Without `th:field`, the `for` attribute on `<sl:field>` gives the input its id, and connects the label to it.
+<.> A hint for whoever tries out the example application, not something for a real application.
+
+There is no `hx-boost` on this page, as it does not use the layout.
+Signing in is a normal form post, followed by a full page load of the page the user wanted to see.
+
+.The login page
+image::2026/12/shadleaf-part-06-01-login.png[link=/images/2026/12/shadleaf-part-06-01-login.png]
+
+.After a wrong password
+image::2026/12/shadleaf-part-06-02-login-failed.png[link=/images/2026/12/shadleaf-part-06-02-login-failed.png]
+
+== The user menu
+
+Once signed in, the user wants to see who they are signed in as, and how to sign out.
+Shadleaf has a https://shadleaf.dev/current/components/user-menu/[`<sl:user-menu>`] for that, which goes in the footer of the sidebar:
+
+[source,html]
+.src/main/resources/templates/layout/main.html
+----
+<sl:sidebar variant="inset" collapsible="icon">
+    <sl:sidebar-header>
+        ...
+    </sl:sidebar-header>
+    <sl:sidebar-content>
+        ...
+    </sl:sidebar-content>
+    <sl:sidebar-footer>
+        <sl:user-menu/>
+    </sl:sidebar-footer>
+</sl:sidebar>
+----
+
+That one tag is all there is to it.
+The menu gets the user from Spring Security, and has a Sign out item.
+Signing out in Spring Security is a `POST` to `/logout` with the CSRF token, so the menu includes a hidden form for it.
+
+.The user menu in the sidebar
+image::2026/12/shadleaf-part-06-03-user-menu.png[link=/images/2026/12/shadleaf-part-06-03-user-menu.png]
+
+The menu shows what Shadleaf knows about the user, through the `#slUser` expression object.
+Out of the box, Shadleaf reads that from the `Authentication` of Spring Security.
+For our in-memory users, a `UserDetails` only has a username, so that is what the menu shows.
+With OpenID Connect, for example with Keycloak, the token also has the full name, the email address and the picture of the user, and the menu shows those.
+
+If your users are in a table of your own, with a full name and an email address next to the username, you can show those as well.
+Declare a https://shadleaf.dev/current/guides/spring-security/#where-the-user-comes-from[`CurrentUserResolver`] bean that builds the user for Shadleaf from your own data, and it replaces the default one.
+
+You can use `#slUser` in your own templates as well:
+
+[source,html]
+----
+<p th:if="${#slUser.signedIn}">Welcome back, [[${#slUser.current.name}]].</p>
+----
+
+== CSRF and htmx
+
+Since part 4, all of our `POST` requests are sent by htmx.
+Now that Spring Security checks the CSRF token, does that still work?
+
+The forms with `th:action`, like the edit form in the sheet, have the hidden CSRF input, so htmx sends it along with the other fields.
+The Delete button of the dialog from part 5 is not in a form, but it works as well: https://github.com/wimdeblauwe/htmx-spring-boot[htmx-spring-boot] adds the CSRF token to the requests that htmx sends.
+So nothing needs to change for that.
+
+== Tests
+
+Our controller tests use `@WebMvcTest`, which also sets up Spring Security.
+Without a user, every request in the tests gets redirected to the login page.
+We add `@WithMockUser` to the test class, so each test runs with a signed-in user:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseControllerTest.java
+----
+@WebMvcTest(ExpenseController.class)
+@WithMockUser
+class ExpenseControllerTest {
+----
+
+The `POST` requests also need a CSRF token, which `csrf()` adds:
+
+[source,java]
+----
+mockMvc.perform(post("/expenses/create").with(csrf())
+                                .param("description", "  Hotel Ghent, 2 nights  ")
+                        ...
+----
+
+The tests with HtmlUnit that submit a form don't need this, as the form on the page already has the hidden CSRF input.
+
+For the login itself, a separate test uses the real `SecurityConfiguration`:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/infrastructure/security/LoginControllerTest.java
+----
+@WebMvcTest(LoginController.class)
+@Import(SecurityConfiguration.class) //<.>
+class LoginControllerTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Test
+    void anonymousUserIsSentToTheLoginPage() throws Exception {
+        mockMvc.perform(get("/expenses"))
+                .andExpect(status().is3xxRedirection())
+                .andExpect(redirectedUrl("/login"));
+    }
+
+    @Test
+    void loginWithCorrectPassword() throws Exception {
+        mockMvc.perform(formLogin().user("alice").password("alice")) //<.>
+                .andExpect(authenticated().withUsername("alice").withRoles("EMPLOYEE"))
+                .andExpect(redirectedUrl("/"));
+    }
+
+    @Test
+    void loginWithWrongPassword() throws Exception {
+        mockMvc.perform(formLogin().user("alice").password("wrong"))
+                .andExpect(unauthenticated())
+                .andExpect(redirectedUrl("/login?error"));
+    }
+
+    @Test
+    void logoutShowsTheLoginPage() throws Exception {
+        mockMvc.perform(logout())
+                .andExpect(unauthenticated())
+                .andExpect(redirectedUrl("/login?logout"));
+        mockMvc.perform(get("/login").param("logout", "")) //<.>
+                .andExpect(status().isOk())
+                .andExpect(view().name("login"));
+    }
+}
+----
+<.> `@WebMvcTest` does not pick up a `@Configuration` class by itself, so we import it.
+<.> `formLogin()` from Spring Security's test support posts the username, password and CSRF token to `/login`, like the form on the login page.
+<.> This is the test that fails without `logout.permitAll()` in the configuration.
+
+== Navigation by role
+
+The sidebar has a Manage group with the Approvals page since part 1.
+Only managers approve expenses, so employees should not see that menu item.
+
+=== Hiding the menu items
+
+The Thymeleaf extras for Spring Security that we added at the start give us the `sec:authorize` attribute.
+It takes the same expressions as Spring Security's `@PreAuthorize`, and leaves out the HTML element if the expression is false:
+
+[source,html]
+.src/main/resources/templates/layout/main.html
+----
+<html lang="en" xmlns:th="http://www.thymeleaf.org" xmlns:sl="https://shadleaf.dev/sl"
+      xmlns:sec="http://www.thymeleaf.org/extras/spring-security" <!--.-->
+      th:fragment="layout(pageTitle, breadcrumb, actions, content)">
+...
+<sl:sidebar-group id="nav-manage" sec:authorize="hasRole('MANAGER')"> <!--.-->
+    <sl:sidebar-group-label>Manage</sl:sidebar-group-label>
+    ...
+</sl:sidebar-group>
+----
+<.> The namespace is not needed for Thymeleaf to work, but it lets IntelliJ IDEA know the `sec:` attributes.
+<.> The whole group, with its label, is only rendered for managers.
+
+The attribute works on a Shadleaf component, just like on a plain HTML element.
+When the expression is false, nothing of the group ends up in the page.
+
+.The sidebar of an employee and of a manager
+image::2026/12/shadleaf-part-06-04-navigation-by-role.png[link=/images/2026/12/shadleaf-part-06-04-navigation-by-role.png]
+
+=== Protecting the pages
+
+Hiding a menu item is not security.
+An employee who knows the address can still type `/approvals` in the address bar.
+We need to update the security configuration to force that a `MANAGER` role is needed to access the `/approvals` URL:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/infrastructure/security/SecurityConfiguration.java
+----
+http.authorizeHttpRequests(auth -> auth
+                .requestMatchers("/shadleaf/**", "/webjars/**", "/assets/**").permitAll()
+                .requestMatchers("/approvals/**").hasRole("MANAGER") //<.>
+                .anyRequest().authenticated())
+----
+<.> Spring Security checks the rules from top to bottom, and uses the first that matches. So this rule must come before `anyRequest()`, which matches every request.
+
+Now an employee who goes to `/approvals` gets a `403 Forbidden` error.
+
+Both the menu and the rule check the same role, but they do different things:
+the menu keeps the application tidy for employees, the rule keeps them out.
+
+=== A page for access denied
+
+The `403` works, but the employee sees Spring Boot's Whitelabel error page, which looks nothing like the rest of the application.
+
+.The Whitelabel error page
+image::2026/12/shadleaf-part-06-05-whitelabel-403.png[link=/images/2026/12/shadleaf-part-06-05-whitelabel-403.png]
+
+Spring Boot looks for a template named after the status code in the `error` folder.
+So for a `403`, we add `error/403.html`, which uses our layout and the https://shadleaf.dev/current/components/empty/[empty] state that we already used for "No expenses yet":
+
+[source,html]
+.src/main/resources/templates/error/403.html
+----
+<html xmlns:th="http://www.thymeleaf.org" xmlns:sl="https://shadleaf.dev/sl"
+      th:replace="~{layout/main :: layout('Access denied', ~{::breadcrumb}, ~{}, ~{::#page-content})}">
+<body>
+<th:block th:ref="breadcrumb">
+    <sl:breadcrumb-item>
+        <sl:breadcrumb-link th:href="@{/}">Dashboard</sl:breadcrumb-link>
+    </sl:breadcrumb-item>
+    <sl:breadcrumb-separator/>
+    <sl:breadcrumb-item>
+        <sl:breadcrumb-page>Access denied</sl:breadcrumb-page>
+    </sl:breadcrumb-item>
+</th:block>
+<div id="page-content">
+    <sl:card>
+        <sl:card-content>
+            <sl:empty>
+                <sl:empty-header>
+                    <sl:empty-media variant="icon"><sl:icon name="shield-x"/></sl:empty-media>
+                    <sl:empty-title level="2">You don't have access to this page</sl:empty-title>
+                    <sl:empty-description>Ask a manager if you think you should.</sl:empty-description>
+                </sl:empty-header>
+                <sl:empty-content>
+                    <sl:button as="a" th:href="@{/}">Go to the dashboard</sl:button> <!--.-->
+                </sl:empty-content>
+            </sl:empty>
+        </sl:card-content>
+    </sl:card>
+</div>
+</body>
+</html>
+----
+<.> Give the user a way forward, instead of a dead end.
+
+The response still has the `403` status code, only the page that comes with it is ours now.
+The page is rendered for the signed-in user, so the sidebar shows the user menu, and leaves out the Manage group, just like on any other page.
+
+.Our own page for access denied
+image::2026/12/shadleaf-part-06-06-access-denied.png[link=/images/2026/12/shadleaf-part-06-06-access-denied.png]
+
+[NOTE]
+====
+We can't write a test for this page using MockMvc.
+Spring Boot renders error pages through a second request inside the servlet container, and MockMvc has no servlet container.
+So the tests below only checks the `403` status.
+
+If really wanted a `@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)` could be used to test this.
+====
+
+=== Testing the roles
+
+`@WithMockUser` takes the roles of the user, so we can run the same page as an employee and as a manager.
+For the menu, a test of the dashboard checks which groups are on the page:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/HomeControllerTest.java
+----
+@WebMvcTest(HomeController.class)
+class HomeControllerTest {
+
+    @Autowired
+    private WebClient webClient;
+
+    @Test
+    @WithMockUser(roles = "EMPLOYEE")
+    void employeeDoesNotSeeTheManageMenu() throws Exception {
+        HtmlPage page = webClient.getPage("/");
+
+        assertThat(page.getElementById("nav-main")).isNotNull();
+        assertThat(page.getElementById("nav-manage")).isNull();
+    }
+
+    @Test
+    @WithMockUser(roles = {"EMPLOYEE", "MANAGER"})
+    void managerSeesTheManageMenu() throws Exception {
+        HtmlPage page = webClient.getPage("/");
+
+        assertThat(page.getElementById("nav-main")).isNotNull();
+        assertThat(page.getElementById("nav-manage")).isNotNull();
+    }
+}
+----
+
+The rule for the approvals page is in `SecurityConfiguration`, so that test imports it, like the test of the login:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalControllerTest.java
+----
+@WebMvcTest(ApprovalController.class)
+@Import(SecurityConfiguration.class)
+class ApprovalControllerTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Test
+    @WithMockUser(roles = "EMPLOYEE")
+    void employeeIsNotAllowedToSeeApprovals() throws Exception {
+        mockMvc.perform(get("/approvals"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    @WithMockUser(roles = {"EMPLOYEE", "MANAGER"})
+    void managerSeesApprovals() throws Exception {
+        mockMvc.perform(get("/approvals"))
+                .andExpect(status().isOk())
+                .andExpect(view().name("approvals/index"));
+    }
+}
+----
+
+[TIP]
+====
+The test is in another package than `SecurityConfiguration`, so we make that class `public`.
+====
+
+== An owner for each expense
+
+Everybody who signs in still sees all expenses.
+The page is called "My expenses", so it is time to make that true: each expense gets an owner, the user who created it.
+
+=== The username as a value object
+
+Spring Security identifies a user by their username.
+That is what we store with each expense.
+Instead of a plain `String`, we use a small value object, like the `Amount` from part 3:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/infrastructure/vo/Username.java
+----
+public record Username(String value) {
+    public Username {
+        Assert.hasText(value, "The Username value should not be empty");
+    }
+
+    public static Username of(Principal principal) { //<.>
+        return new Username(principal.getName());
+    }
+}
+----
+<.> Turns the signed-in user of a request into a `Username`. More on that in the controller below.
+
+The record lives in `infrastructure.vo`, and not in the `expense` package, as other parts of the application will need it too.
+An `AttributeConverter` stores it as a `VARCHAR`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/infrastructure/repository/UsernameAttributeConverter.java
+----
+@Converter(autoApply = true)
+class UsernameAttributeConverter implements AttributeConverter<Username, String> {
+    @Override
+    public String convertToDatabaseColumn(Username attribute) {
+        return attribute.value();
+    }
+
+    @Override
+    public Username convertToEntityAttribute(String dbData) {
+        return new Username(dbData);
+    }
+}
+----
+
+The `Expense` entity gets an `owner` field, which is set in the constructor and never changes:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/Expense.java
+----
+@Entity
+public class Expense extends AbstractEntity<ExpenseId> {
+    private Username owner;
+    private String description;
+    ...
+
+    public Expense(ExpenseId id,
+                   Username owner,
+                   String description,
+                   ...) {
+        super(id);
+        this.owner = owner;
+        ...
+    }
+
+    public Username getOwner() {
+        return owner;
+    }
+----
+
+=== The migration
+
+The expenses that are already in the database have no owner.
+A new Flyway migration adds the column, gives the existing expenses to one of the demo users, and only then makes the column required:
+
+[source,sql]
+.src/main/resources/db/migration/V1.2.0__expense_owner.sql
+----
+ALTER TABLE expense ADD COLUMN owner VARCHAR;
+
+UPDATE expense
+SET owner = 'alice';
+
+ALTER TABLE expense ALTER COLUMN owner SET NOT NULL;
+
+CREATE INDEX expense_owner_idx ON expense (owner); --<.>
+----
+<.> Every query for the list of expenses now filters on the owner.
+
+In a real application, you would need to think about who owns the existing data.
+For our demo, alice gets everything.
+If you start with an empty database and the `init` profile, the `DemoDataSeeder` spreads the expenses over alice, bob and carol.
+
+=== Only the expenses of the owner
+
+The repository now always takes the owner into account:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/repository/ExpenseRepository.java
+----
+public interface ExpenseRepository {
+    ...
+    Expense getByIdAndOwner(ExpenseId id, Username owner); //<.>
+
+    Page<Expense> findAll(Username owner, ExpenseFilter filter, Pageable pageable); //<.>
+    ...
+}
+----
+<.> Gets an expense of the owner. For an expense of somebody else, it throws an `ExpenseNotFoundException`.
+<.> Finds the expenses of the owner that match the search and filters from part 4.
+
+The query of part 4 gets one extra condition:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/repository/SpringDataJpaExpenseRepository.java
+----
+String FROM_WHERE = """
+        from Expense e left join Project p on p.id = e.project
+        where e.owner = :owner
+          and (:pattern is null
+               or lower(e.description) like :pattern escape '\\'
+               or lower(p.name) like :pattern escape '\\')
+          ...
+        """;
+----
+
+For `getByIdAndOwner`, a derived query is enough: `Optional<Expense> findByIdAndOwner(ExpenseId id, Username owner)`.
+
+The use cases pass the owner on.
+For example, the edit:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/usecase/EditExpense.java
+----
+public Expense execute(Username owner, ExpenseId id, EditExpenseParameters parameters) {
+    Expense expense = repository.getByIdAndOwner(id, owner);
+    ...
+}
+----
+
+When bob opens the address of an expense of alice, he gets a `404 Not Found`, as if the expense does not exist.
+A `403 Forbidden` would tell him that there is an expense with that id.
+For an expense, that is not a big secret, but it is a good habit not to give away which ids exist.
+
+Note that there is no separate `if` that compares the owner: `getByIdAndOwner` only finds the expense when it belongs to the given owner.
+Hiding the expenses of others from the table is not enough, for the same reason that hiding the Manage menu was not enough: anybody can type an address.
+Because the edit, the delete and the submit also load the expense with `getByIdAndOwner`, typing the address of somebody else's expense gets a 404 too.
+
+=== The signed-in user in the controller
+
+Spring MVC can pass the signed-in user to a controller method as a `java.security.Principal`.
+The controller turns that into a `Username` for the use case:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+@GetMapping
+public String index(@ModelAttribute("search") ExpenseSearchFormData search,
+                    @SortDefault(sort = "date", direction = Sort.Direction.DESC) Pageable pageable,
+                    Principal principal, //<.>
+                    HtmxRequest htmxRequest,
+                    Model model) {
+    ...
+    model.addAttribute("page", getExpenses.execute(Username.of(principal), search.toFilter(), withStableOrder(pageable)));
+    ...
+}
+----
+<.> Every page requires a signed-in user, so the `principal` is never `null` here.
+
+The other methods of the controller get a `Principal` parameter in the same way.
+
+`Principal` only knows the name of the user.
+With form login, that is the username.
+If you would later switch to OAuth2, `getName()` still gives a unique name for the user, so the controller does not need to change.
+
+[NOTE]
+====
+Instead of declaring a `Principal` parameter, you can also use `@AuthenticationPrincipal UserDetails` which would give the `UserDetails` object itself.
+This allows to get other properties of the user besides the user's name.
+====
+
+=== Tests
+
+`ExpenseMother` gets an owner, which is alice by default:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/expense/ExpenseMother.java
+----
+public static final Username ALICE = new Username("alice");
+public static final Username BOB = new Username("bob");
+
+public static class Builder {
+    private ExpenseId id = new ExpenseId(UUID.randomUUID());
+    private Username owner = ALICE;
+    ...
+----
+
+The controller test now runs as alice, so the expenses it saves are hers:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseControllerTest.java
+----
+@WebMvcTest(ExpenseController.class)
+@WithMockUser(username = "alice") // the default owner of ExpenseMother
+class ExpenseControllerTest {
+----
+
+And new tests check that an expense of bob stays out of reach:
+
+[source,java]
+----
+@Test
+void testIndex_onlyExpensesOfTheSignedInUser() throws Exception {
+    saveExpense("Taxi", LocalDate.of(2026, 11, 1), "10.00");
+    repository.save(expense().id(repository.nextId()).owner(BOB).description("Hotel of Bob").build());
+
+    HtmlPage page = webClient.getPage("/expenses");
+
+    assertThat(descriptions(page)).containsExactly("Taxi");
+}
+
+@Test
+void testEditExpenseForm_expenseOfSomebodyElse() throws Exception {
+    ExpenseId id = repository.nextId();
+    repository.save(expense().id(id).owner(BOB).build());
+
+    mockMvc.perform(get("/expenses/" + id.asString()))
+            .andExpect(status().isNotFound());
+}
+----
+
+== Submitting an expense
+
+A new expense starts as a draft.
+Until now, nothing could change that, so there is nothing for a manager to approve.
+We add a Submit action to the menu of each row.
+
+=== Only a draft can change
+
+Once an expense is submitted, the employee should no longer change or delete it: the manager approves what was submitted, not something that changed afterwards.
+That is a rule of the domain, so it goes in `Expense`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/Expense.java
+----
+public boolean isDraft() {
+    return status == ExpenseStatus.DRAFT;
+}
+
+public void validateIsDraft() { //<.>
+    if (!isDraft()) {
+        throw new ExpenseNotDraftException(getId(), status);
+    }
+}
+
+public void submit() {
+    validateIsDraft();
+    status = ExpenseStatus.SUBMITTED;
+}
+----
+<.> Used by `submit()`, but also by the use cases that edit and delete an expense.
+
+`ExpenseNotDraftException` is annotated with `@ResponseStatus(HttpStatus.CONFLICT)`, so a request that tries to change a submitted expense gets a `409 Conflict`.
+The user interface does not offer that, but an old tab, or a user who types the address, can still try.
+
+The edit and delete use cases call `expense.validateIsDraft()` right after they get the expense.
+The controller does the same when it shows the edit form or the delete dialog, so those don't open for a submitted expense either.
+
+A use case for the submit itself is short:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/usecase/SubmitExpense.java
+----
+@UseCase
+public class SubmitExpense {
+    private final ExpenseRepository repository;
+
+    public SubmitExpense(ExpenseRepository repository) {
+        this.repository = repository;
+    }
+
+    public Expense execute(Username owner, ExpenseId id) {
+        Expense expense = repository.getByIdAndOwner(id, owner); //<.>
+        expense.submit();
+        repository.save(expense);
+        return expense;
+    }
+}
+----
+<.> Only the owner can submit their expense.
+
+=== The menu of a row
+
+The menu gets a Submit item between Edit and Delete.
+For an expense that is no longer a draft, all items are disabled:
+
+[source,html]
+.src/main/resources/templates/expenses/fragments.html
+----
+<sl:dropdown-menu-content align="end">
+    <sl:dropdown-menu-item as="a" th:disabled="${!expense.draft}" <!--.-->
+                           th:href="@{/expenses/{id}(id=${expense.id.asString()})}"
+                           hx:get="@{/expenses/{id}(id=${expense.id.asString()})}"
+                           hx-target="#expense-edit-body">
+        <sl:icon name="pencil"/>Edit
+    </sl:dropdown-menu-item>
+    <sl:dropdown-menu-item th:disabled="${!expense.draft}"
+                           hx:post="@{/expenses/{id}/submit(id=${expense.id.asString()})}"> <!--.-->
+        <sl:icon name="send"/>Submit
+    </sl:dropdown-menu-item>
+    <sl:dropdown-menu-separator/>
+    <sl:dropdown-menu-item variant="destructive" th:disabled="${!expense.draft}"
+                           hx:get="@{/expenses/{id}/delete(id=${expense.id.asString()})}"
+                           hx-target="#modal-root">
+        <sl:icon name="trash-2"/>Delete
+    </sl:dropdown-menu-item>
+</sl:dropdown-menu-content>
+----
+<.> A disabled item is dimmed, can't be clicked, and the arrow keys skip it.
+<.> The submit is a `POST`, as it changes the expense. There is no `hx-target`: the answer replaces the row with an out-of-band swap, as we will see below.
+
+Why disable the items, instead of leaving out the menu for those rows?
+Because of the focus.
+After the submit, the row is replaced by a new one.
+In part 5, we saw that htmx puts the focus back on the element with the same id in the new row, the menu button.
+If the new row had no menu button, the focus would be lost, and a keyboard user would have to start from the top of the page again.
+Disabled items also tell the user that the actions exist, but are not possible for this expense.
+
+The description in the first column links to the edit sheet since part 5.
+For an expense that is not a draft, it is plain text:
+
+[source,html]
+.src/main/resources/templates/expenses/fragments.html
+----
+<td>
+    <a th:if="${expense.draft}"
+       th:href="@{/expenses/{id}(id=${expense.id.asString()})}" th:text="${expense.description}"
+       hx:get="@{/expenses/{id}(id=${expense.id.asString()})}" hx-target="#expense-edit-body"
+       class="font-medium hover:underline">Hotel Ghent, 2 nights</a>
+    <span th:unless="${expense.draft}" th:text="${expense.description}"
+          class="font-medium">Hotel Ghent, 2 nights</span>
+</td>
+----
+
+.Submit in the menu of a draft
+image::2026/12/shadleaf-part-06-07-submit-menu.png[link=/images/2026/12/shadleaf-part-06-07-submit-menu.png]
+
+=== The answer to the submit
+
+The controller does the same as after an edit in the sheet: it answers with the updated row, and a toast:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+@PostMapping("/{id}/submit")
+public String doSubmitExpense(@PathVariable UUID id,
+                              Principal principal,
+                              HtmxResponse htmxResponse,
+                              Model model) {
+    Expense expense = submitExpense.execute(Username.of(principal), new ExpenseId(id));
+    htmxResponse.addTrigger("sl-toast", Toast.success("Expense submitted").withDescription(expense.getDescription()));
+    htmxResponse.setReswap(HtmxReswap.none()); //<.>
+    model.addAttribute("updatedExpense", expense);
+    return "expenses/fragments :: row-oob"; //<.>
+}
+----
+<.> Without a target, htmx would swap the answer into the menu item that sent the request. `none` keeps the item as it is, and only the out-of-band swap happens.
+<.> The fragment from part 5 that renders the row with `hx-swap-oob="true"`.
+
+The row stays in its place, with a Submitted badge and a disabled menu.
+If the user filtered on the Draft status, the row stays visible until the next search, for the same reasons as after an edit in part 5.
+
+.After the submit
+image::2026/12/shadleaf-part-06-08-submitted.png[link=/images/2026/12/shadleaf-part-06-08-submitted.png]
+
+=== Testing the submit
+
+A unit test checks the rule in `Expense`, for every status except the draft:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/expense/ExpenseTest.java
+----
+@ParameterizedTest
+@EnumSource(value = ExpenseStatus.class, names = "DRAFT", mode = EnumSource.Mode.EXCLUDE)
+void onlyDraftCanBeSubmitted(ExpenseStatus status) {
+    Expense expense = expense().status(status).build();
+
+    assertThatExceptionOfType(ExpenseNotDraftException.class)
+            .isThrownBy(expense::submit);
+    assertThat(expense.getStatus()).isEqualTo(status);
+}
+----
+
+The controller test checks the answer:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseControllerTest.java
+----
+@Test
+void testSubmitExpense() throws Exception {
+    ExpenseId id = repository.nextId();
+    repository.save(expense().id(id).description("Taxi").build());
+
+    MockHttpServletResponse response = mockMvc.perform(post("/expenses/" + id.asString() + "/submit").with(csrf())
+                                                               .header("HX-Request", "true"))
+            .andExpect(status().isOk())
+            .andExpect(view().name("expenses/fragments :: row-oob"))
+            .andExpect(header().string("HX-Reswap", "none"))
+            .andReturn().getResponse();
+
+    assertThat(response.getHeader("HX-Trigger")).contains("\"sl-toast\"", "Expense submitted", "Taxi");
+    assertThat(response.getContentAsString().strip())
+            .startsWith("<tr id=\"expense-" + id.asString() + "\"")
+            .contains("hx-swap-oob=\"true\"")
+            .contains("Submitted")
+            .contains("id=\"expense-%s-actions-trigger\"".formatted(id.asString())); //<.>
+    assertThat(repository.getById(id).getStatus()).isEqualTo(ExpenseStatus.SUBMITTED);
+}
+----
+<.> The new row still has the menu button with the same id, so the focus returns to it.
+
+== Conclusion
+
+In this part, we added users and roles with Spring Security.
+Employees sign in on a login page, find their name in the user menu, and see only their own expenses.
+Only managers see the Approvals page, and anybody else who opens it gets an access denied page in the style of the application.
+When an expense is ready, the employee submits it, and from then on it can no longer be changed.
+
+In the next part, managers approve and reject the submitted expenses, a few at once with the row selection of the table.
+
+See https://github.com/wimdeblauwe/blog-example-code/tree/part-6/spendleaf[spendleaf] on GitHub for the full sources of this part.
+
+If you have any questions or remarks, feel free to post a comment at https://github.com/wimdeblauwe/wimdeblauwe.com/discussions[GitHub discussions].
