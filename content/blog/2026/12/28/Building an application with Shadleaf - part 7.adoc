@@ -1,0 +1,806 @@
+---
+title: "Building an application with Shadleaf - part 7"
+date: 2026-12-28
+draft: true
+tags: ["thymeleaf", "spring-boot", "htmx", "spring-security"]
+keywords: []
+description: "Part 7 of the Shadleaf component library tutorial showing an approvals page for managers: selecting table rows for a bulk action, actions in the menu of a row, a reason for rejection in a dialog and a popover, and htmx after an expired session"
+---
+:imagesdir: /images
+:icons: font
+:table-caption!:
+:2c: ::
+:underscore: _
+
+In https://www.wimdeblauwe.com/blog/2026/12/21/building-an-application-with-shadleaf---part-6/[part 6] of _Building an application with Shadleaf_, we added users and roles with Spring Security.
+Employees sign in, see only their own expenses, and submit them for approval.
+But the Approvals page, which only managers can open, is still empty.
+In this part, managers approve and reject the submitted expenses.
+
+<!--more-->
+
+On the Approvals page, a manager selects rows to approve several expenses at once, or uses the menu of a row for a single one.
+A rejection needs a reason, which the manager types in a dialog, and the employee reads in a popover.
+We end with what htmx does when the session has expired, and with pointers for going further with security.
+
+== The approvals page
+
+A submitted expense waits for a manager.
+The Approvals page, which only managers can open since part 6, lists those expenses.
+A manager selects a few rows, and approves or rejects them all at once.
+
+=== Approving
+
+The rules go in `Expense`, next to `submit()`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/Expense.java
+----
+public void approve(Username manager) {
+    validateCanBeDecidedBy(manager);
+    status = ExpenseStatus.APPROVED;
+}
+
+private void validateCanBeDecidedBy(Username manager) {
+    if (status != ExpenseStatus.SUBMITTED) { //<.>
+        throw new ExpenseNotSubmittedException(getId(), status);
+    }
+    if (owner.equals(manager)) { //<.>
+        throw new OwnExpenseDecisionException(getId());
+    }
+}
+----
+<.> Only a submitted expense can be approved or rejected. `ExpenseNotSubmittedException` has `@ResponseStatus(HttpStatus.CONFLICT)`, like `ExpenseNotDraftException`.
+<.> Carol is a manager, but she also has expenses of her own. She can't approve those herself. `OwnExpenseDecisionException` answers with `403 Forbidden`.
+
+The Approvals page does not show the manager's own expenses, so why check it here?
+For the same reason as before: anybody can send a request with any id.
+
+Rejecting follows the same rules, but it also needs a reason.
+We will get to that after approving works.
+
+=== The expenses to approve
+
+The repository gets one more method:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/repository/ExpenseRepository.java
+----
+/**
+ * Finds the expenses that wait for the approval of the manager: the submitted expenses of everybody else.
+ */
+Page<Expense> findAllToApprove(Username manager, Pageable pageable);
+----
+
+A derived query of Spring Data does the work:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/repository/JpaExpenseRepository.java
+----
+@Override
+public Page<Expense> findAllToApprove(Username manager, Pageable pageable) {
+    return repository.findAllByStatusAndOwnerNot(ExpenseStatus.SUBMITTED, manager, pageable);
+}
+----
+
+The table on the Approvals page can't be sorted.
+The use case shows the expenses that have waited the longest first:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/usecase/GetExpensesToApprove.java
+----
+@UseCase(readOnly = true)
+public class GetExpensesToApprove {
+    // The expenses that have waited the longest come first. The id keeps rows of the same date on their page.
+    private static final Sort OLDEST_FIRST = Sort.by("date", "id");
+
+    ...
+
+    public Page<Expense> execute(Username manager, Pageable pageable) {
+        return repository.findAllToApprove(manager,
+                                           PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(), OLDEST_FIRST));
+    }
+}
+----
+
+`ApproveExpenses` takes a list of ids:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/usecase/ApproveExpenses.java
+----
+@UseCase
+public class ApproveExpenses {
+    ...
+
+    public List<Expense> execute(Username manager, List<ExpenseId> ids) {
+        List<Expense> expenses = ids.stream().map(repository::getById).toList();
+        for (Expense expense : expenses) {
+            expense.approve(manager);
+            repository.save(expense);
+        }
+        return expenses;
+    }
+}
+----
+
+`@UseCase` makes the method transactional.
+When one of the expenses can't be approved, for example because another manager just rejected it, the exception rolls back the whole transaction.
+Either all selected expenses are approved, or none of them.
+
+=== Selecting rows
+
+Shadleaf has two components for selecting rows in a table:
+
+* `<sl:table-select-all>` goes in the header cell above the checkboxes. It checks or unchecks all rows on the page, and shows a minus when only some of them are checked.
+* `<sl:table-selection-count>` says how many rows are selected: "2 of 10 selected".
+
+The checkboxes of the rows are your own `sl:checkbox` elements.
+They are normal form fields, so the table goes in a form, together with the button that acts on the selection:
+
+[source,html]
+.src/main/resources/templates/approvals/index.html
+----
+<div id="approvals-results" th:fragment="results">
+    <sl:card id="nothing-to-approve" th:if="${page.totalElements == 0}">
+        ...
+    </sl:card>
+
+    <th:block th:unless="${page.totalElements == 0}">
+        <form id="approvals-form" method="post" th:action="${pageUrl}"> <!--.-->
+            <div class="mb-4 flex flex-wrap items-center gap-2">
+                <sl:button id="approvals-approve" type="submit" name="decision" value="approve" <!--.-->
+                           hx:post="${pageUrl}" hx-target="#approvals-results" hx-swap="outerHTML"> <!--.-->
+                    <sl:icon name="check"/>Approve selected
+                </sl:button>
+                ...
+            </div>
+            <sl:table id="approvals-table" th:page="${page}">
+                <thead>
+                <tr>
+                    <th><sl:table-select-all/></th>
+                    <th>Description</th>
+                    <th>Employee</th>
+                    ...
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="expense : ${page}" th:id="|approval-${expense.id.asString()}|">
+                    <td>
+                        <sl:checkbox name="ids" th:value="${expense.id.asString()}"
+                                     th:aria-labelledby="|approval-${expense.id.asString()}-description|"/> <!--.-->
+                    </td>
+                    <td th:id="|approval-${expense.id.asString()}-description|" th:text="${expense.description}"
+                        class="font-medium">Hotel Ghent, 2 nights</td>
+                    <td th:text="${expense.owner.value}">alice</td>
+                    ...
+                </tr>
+                </tbody>
+            </sl:table>
+        </form>
+
+        <div class="mt-4 flex flex-wrap items-center justify-between gap-4"
+             hx-target:inherited="#approvals-results" hx-select:inherited="#approvals-results"
+             hx-swap:inherited="outerHTML show:none">
+            <sl:table-selection-count for="approvals-table"/> <!--.-->
+            <div class="flex flex-wrap items-center gap-6">
+                <sl:pagination-size th:page="${page}"/>
+                <sl:pagination th:page="${page}" class="m-0 w-auto"/>
+            </div>
+        </div>
+    </th:block>
+</div>
+----
+<.> The form posts to the address of the page itself, with its paging: `/approvals?page=1&size=10`. So the controller knows which page to show after the action.
+<.> The `decision` parameter tells the controller what to do with the selected expenses. The Reject selected button comes later in this post.
+<.> With htmx, the button itself makes the request. A `POST` from a button inside a form sends the values of the form, so the checked `ids` go along.
+<.> Each checkbox needs a name for a screen reader, and the rows must be told apart. `aria-labelledby` points to the cell with the description, so the checkbox reads as "Hotel Ghent, 2 nights".
+<.> The count does not have to be inside the table, or even inside the form. The `for` attribute points to the table.
+
+The pagination is outside the form, as it has nothing to send: its links are plain `GET` requests.
+
+Select-all and the count need JavaScript, so they stay hidden until Alpine starts.
+Without JavaScript, the user checks the rows one by one, and Approve selected submits the form as a normal post.
+
+.Two expenses selected on the Approvals page
+image::2026/12/shadleaf-part-07-01-approvals.png[link=/images/2026/12/shadleaf-part-07-01-approvals.png]
+
+=== The controller
+
+The `decision` parameter picks the controller method:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalController.java
+----
+@PostMapping(params = "decision=approve")
+public String doApproveSelected(@RequestParam(name = "ids", required = false) @Nullable List<UUID> ids, //<.>
+                                Pageable pageable,
+                                Principal principal,
+                                HtmxRequest htmxRequest,
+                                HtmxResponse htmxResponse,
+                                Model model,
+                                RedirectAttributes redirectAttributes) {
+    Username manager = Username.of(principal);
+    Toast toast;
+    if (ids == null || ids.isEmpty()) {
+        toast = Toast.info("Select the expenses first");
+    } else {
+        List<Expense> expenses = approveExpenses.execute(manager, ids.stream().map(ExpenseId::new).toList());
+        toast = Toast.success(count(expenses) + " approved"); //<.>
+    }
+    if (!htmxRequest.isHtmxRequest()) { //<.>
+        redirectAttributes.addFlashAttribute("toasts", List.of(toast));
+        return "redirect:" + pageUrl();
+    }
+    return results(manager, pageable, null, htmxResponse, model, toast);
+}
+----
+<.> A browser sends no `ids` at all when nothing is checked.
+<.> `count` returns "1 expense" or "3 expenses".
+<.> Without JavaScript, the controller redirects back to the page, with the toast as a flash attribute.
+
+With htmx, `results` answers with the table again:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalController.java
+----
+private String results(Username manager,
+                       Pageable pageable,
+                       @Nullable Function<Page<Expense>, @Nullable ExpenseId> focus, //<.>
+                       HtmxResponse htmxResponse,
+                       Model model,
+                       Toast toast) {
+    Page<Expense> page = getExpensesToApprove.execute(manager, pageable);
+    String pageUrl = pageUrl();
+    if (page.isEmpty() && page.getNumber() > 0) { //<.>
+        page = getExpensesToApprove.execute(manager, pageable.withPage(Math.max(page.getTotalPages() - 1, 0)));
+        pageUrl = UriComponentsBuilder.fromUriString(pageUrl).replaceQueryParam("page", page.getNumber()).toUriString();
+        htmxResponse.setReplaceUrl(pageUrl);
+    }
+    model.addAttribute("page", page);
+    model.addAttribute("pageUrl", pageUrl);
+    model.addAttribute("focusExpense", focus != null ? focus.apply(page) : null);
+    htmxResponse.addTrigger("sl-toast", toast);
+    return "approvals/index :: results"; //<.>
+}
+----
+<.> Which row gets the focus after the swap. After Approve selected, there is none. We'll need it for the menu of a row.
+<.> When the manager approved all expenses on the last page, that page is now empty. Just like after a delete in part 5, the controller shows the page before it, and updates the address in the browser.
+<.> The answer is the results fragment, which replaces the table. The approved expenses are no longer in it.
+
+`pageUrl()` builds the address of the page from the query string of the request:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalController.java
+----
+private static String pageUrl() {
+    return UriComponentsBuilder.fromPath("/approvals")
+            .query(ServletUriComponentsBuilder.fromCurrentRequest().build().getQuery())
+            .toUriString();
+}
+----
+
+The new results have new checkboxes, all unchecked.
+Select-all and the count follow along: they see the new rows, and the count is back to "0 of 10 selected".
+The focus stays on Approve selected: the new fragment has a button with the same id, and htmx puts the focus back on it.
+
+.After approving two expenses
+image::2026/12/shadleaf-part-07-02-approved.png[link=/images/2026/12/shadleaf-part-07-02-approved.png]
+
+[TIP]
+====
+This is a pattern you can reuse for any action on several rows of a table, like archiving, exporting or assigning:
+
+* Wrap the table in a form, with a checkbox in each row. All checkboxes have the same name and the id of the row as value, so the controller gets them as one `List<UUID> ids`.
+* Give each action button a `name` and a `value`, like `decision=approve`, so the controller method can be picked with `params`.
+* Add `<sl:table-select-all>` and `<sl:table-selection-count>` for the comfort of selecting.
+* Answer with the new results, so the rows that are done disappear and the selection starts over.
+
+Because the checkboxes are normal form fields, the page also works without JavaScript.
+====
+
+=== Testing the approvals page
+
+The domain test checks that a manager can't approve their own expense:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/expense/ExpenseTest.java
+----
+@Test
+void managerCanNotDecideOnOwnExpense() {
+    Expense expense = expense().owner(CAROL).status(ExpenseStatus.SUBMITTED).build();
+
+    assertThatExceptionOfType(OwnExpenseDecisionException.class)
+            .isThrownBy(() -> expense.approve(CAROL));
+    ...
+    assertThat(expense.getStatus()).isEqualTo(ExpenseStatus.SUBMITTED);
+}
+----
+
+`ApprovalControllerTest` now runs as carol, a manager.
+It uses the in-memory repository, like `ExpenseControllerTest`:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalControllerTest.java
+----
+@WebMvcTest(ApprovalController.class)
+@Import(SecurityConfiguration.class)
+@WithMockUser(username = "carol", roles = {"EMPLOYEE", "MANAGER"})
+class ApprovalControllerTest {
+    ...
+
+    @Test
+    void testApprove() throws Exception {
+        ExpenseId hotel = saveSubmitted(ALICE, "Hotel");
+        ExpenseId taxi = saveSubmitted(BOB, "Taxi");
+        ExpenseId lunch = saveSubmitted(BOB, "Lunch");
+
+        MockHttpServletResponse response = mockMvc.perform(post("/approvals").with(csrf())
+                                                                   .header("HX-Request", "true")
+                                                                   .param("ids", hotel.asString(), taxi.asString())
+                                                                   .param("decision", "approve"))
+                .andExpect(status().isOk())
+                .andExpect(view().name("approvals/index :: results"))
+                .andExpect(model().attribute("page", hasProperty("totalElements", equalTo(1L))))
+                .andReturn().getResponse();
+
+        assertThat(response.getHeader("HX-Trigger")).contains("\"sl-toast\"", "2 expenses approved");
+        assertThat(repository.getById(hotel).getStatus()).isEqualTo(ExpenseStatus.APPROVED);
+        assertThat(repository.getById(taxi).getStatus()).isEqualTo(ExpenseStatus.APPROVED);
+        assertThat(repository.getById(lunch).getStatus()).isEqualTo(ExpenseStatus.SUBMITTED);
+    }
+}
+----
+
+Other tests check that the page only shows the submitted expenses of others, and that carol gets a `403` when she posts the id of her own expense.
+One test uses HtmlUnit with JavaScript turned off: it checks a row, clicks Approve selected, and follows the redirect back to the page.
+
+== Approving from the menu of a row
+
+Selecting a row to approve a single expense is a detour.
+Like on the My expenses page, each row gets a menu with the actions for that expense:
+
+[source,html]
+.src/main/resources/templates/approvals/index.html
+----
+<td data-align="end">
+    <sl:dropdown-menu th:id="|approval-${expense.id.asString()}-actions|">
+        <sl:dropdown-menu-trigger variant="ghost" size="icon-sm"
+                                  th:aria-label="|Actions for ${expense.description}|"
+                                  th:autofocus="${expense.id == focusExpense}"> <!--.-->
+            <sl:icon name="ellipsis"/>
+        </sl:dropdown-menu-trigger>
+        <sl:dropdown-menu-content align="end">
+            <sl:dropdown-menu-item type="submit" name="approve" th:value="${expense.id.asString()}" <!--.-->
+                                   hx:post="${pageUrl}" hx-target="#approvals-results"
+                                   hx-swap="outerHTML">
+                <sl:icon name="check"/>Approve
+            </sl:dropdown-menu-item>
+            <sl:dropdown-menu-item variant="destructive"
+                                   hx:get="@{/approvals/reject(ids=${expense.id.asString()},fromRowMenu=true)}"
+                                   hx-target="#reject-expenses-body"> <!--.-->
+                <sl:icon name="x"/>Reject…
+            </sl:dropdown-menu-item>
+        </sl:dropdown-menu-content>
+    </sl:dropdown-menu>
+</td>
+----
+<.> After the row is gone, the focus goes to the menu button of the row that took its place, as after a delete in part 5.
+<.> The menu is inside the form of the table. Approve is a submit button with the id of the expense as its value. It works without JavaScript too.
+<.> Reject opens a dialog, see below.
+
+A `POST` from inside the form sends the checked `ids` as well.
+That's no problem: the `approve` parameter picks another controller method, which ignores them:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalController.java
+----
+@PostMapping(params = "approve")
+public String doApprove(@RequestParam("approve") UUID id,
+                        Pageable pageable,
+                        Principal principal,
+                        HtmxRequest htmxRequest,
+                        HtmxResponse htmxResponse,
+                        Model model,
+                        RedirectAttributes redirectAttributes) {
+    Username manager = Username.of(principal);
+    ExpenseId expenseId = new ExpenseId(id);
+    List<Expense> before = getExpensesToApprove.execute(manager, pageable).getContent(); //<.>
+    Expense expense = approveExpenses.execute(manager, List.of(expenseId)).getFirst();
+    Toast toast = Toast.success("Expense approved").withDescription(expense.getDescription());
+    if (!htmxRequest.isHtmxRequest()) {
+        redirectAttributes.addFlashAttribute("toasts", List.of(toast));
+        return "redirect:" + pageUrl();
+    }
+    return results(manager, pageable, focusAfter(before, expenseId), htmxResponse, model, toast);
+}
+----
+<.> The rows before the approval, to find the place of the approved expense.
+
+`focusAfter` returns a function that picks the expense in the place of the approved one, once `results` knows the new page:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalController.java
+----
+private static Function<Page<Expense>, @Nullable ExpenseId> focusAfter(List<Expense> before, ExpenseId decided) {
+    return after -> {
+        if (after.isEmpty()) {
+            return null;
+        }
+        int index = before.stream().map(Expense::getId).toList().indexOf(decided);
+        return after.getContent().get(Math.min(Math.max(index, 0), after.getNumberOfElements() - 1)).getId();
+    };
+}
+----
+
+It has to be a function: when the last page becomes empty, `results` shows the page before it, and the focus goes to a row on that page.
+
+.The menu of a row on the Approvals page
+image::2026/12/shadleaf-part-07-03-approval-menu.png[link=/images/2026/12/shadleaf-part-07-03-approval-menu.png]
+
+== A reason for rejection
+
+An employee whose expense is rejected wants to know why.
+So a manager has to give a reason, both from the menu of a row and with Reject selected.
+
+=== The reason in the domain
+
+The reason is a value object:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/RejectionReason.java
+----
+public record RejectionReason(String value) {
+    public static final int MAX_LENGTH = 500;
+
+    public RejectionReason {
+        Assert.hasText(value, "The RejectionReason value should not be blank");
+        Assert.isTrue(value.length() <= MAX_LENGTH,
+                      "The RejectionReason value should be at most " + MAX_LENGTH + " characters");
+    }
+}
+----
+
+`Expense` stores it in a new column, added by the migration `V1.3.0__expense_rejection_reason.sql`:
+
+[source,sql]
+.src/main/resources/db/migration/V1.3.0__expense_rejection_reason.sql
+----
+ALTER TABLE expense
+    ADD COLUMN rejection_reason VARCHAR(500);
+----
+
+Only a rejected expense has a reason, so the column allows `null`, and so does the `RejectionReasonAttributeConverter` that maps it.
+
+The `reject` method on `Expense` requires the reason:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/Expense.java
+----
+public void reject(Username manager, RejectionReason reason) {
+    validateCanBeDecidedBy(manager);
+    status = ExpenseStatus.REJECTED;
+    rejectionReason = reason;
+}
+----
+
+`RejectExpenses` is like `ApproveExpenses`, with one more parameter: `execute(Username manager, List<ExpenseId> ids, RejectionReason reason)`.
+With _Reject selected_, all selected expenses get the same reason.
+
+=== One dialog for both
+
+The confirmation dialog is part of the Approvals page.
+It is placed outside the results, so a swap of the table does not remove it:
+
+[source,html]
+.src/main/resources/templates/approvals/index.html
+----
+<sl:dialog id="reject-expenses">
+    <sl:dialog-header>
+        <sl:dialog-title>Reason for rejection</sl:dialog-title>
+        <sl:dialog-description>The employee sees this reason with the expense.</sl:dialog-description>
+    </sl:dialog-header>
+    <sl:dialog-body/> <!--.-->
+    <sl:dialog-footer>
+        <sl:button variant="outline" commandfor="reject-expenses" command="close">Cancel</sl:button>
+        <sl:button variant="destructive" type="submit" form="reject-expenses-form">Reject</sl:button> <!--.-->
+    </sl:dialog-footer>
+</sl:dialog>
+----
+<.> `sl:dialog-body` is the part that htmx loads. Its id is `reject-expenses-body`, the id of the dialog with `-body` after it.
+<.> The footer is not in the form, so the Reject button points to it with `form`.
+
+A request that targets the body opens the dialog at once, with a spinner until the answer is there.
+This is similar to how the side sheet works we saw in part 5.
+The Reject item in the menu of a row is one such request, as we saw above.
+Reject selected, next to Approve selected, is the other:
+
+[source,html]
+.src/main/resources/templates/approvals/index.html
+----
+<sl:button id="approvals-reject" type="button" variant="outline"
+           hx:get="@{/approvals/reject}" hx-include="[name='ids']" <!--.-->
+           hx-target="#reject-expenses-body">
+    <sl:icon name="x"/>Reject selected
+</sl:button>
+----
+<.> A `GET` sends no form values. `hx-include` adds the checked checkboxes to the request: `/approvals/reject?ids=...&ids=...`.
+
+The controller answers with the form for the body:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalController.java
+----
+@GetMapping("/reject")
+public String rejectForm(@RequestParam(name = "ids", required = false) @Nullable List<UUID> ids,
+                         @RequestParam(name = "fromRowMenu", defaultValue = "false") boolean fromRowMenu,
+                         HtmxRequest htmxRequest,
+                         Model model) {
+    model.addAttribute("rejection", RejectExpensesFormData.of(ids != null ? ids : List.of(), fromRowMenu));
+    model.addAttribute("pageUrl", pageUrl(htmxRequest)); //<.>
+    return "approvals/fragments :: reject-form";
+}
+----
+<.> The form posts to the page with its paging, like the form of the table. htmx sends the address of the page in the `HX-Current-URL` header.
+
+[source,html]
+.src/main/resources/templates/approvals/fragments.html
+----
+<form th:fragment="reject-form" id="reject-expenses-form" th:object="${rejection}" method="post" novalidate
+      th:action="${pageUrl}" hx:post="${pageUrl}" hx-target="this" hx-swap="outerHTML">
+    <input type="hidden" name="decision" value="reject">
+    <input type="hidden" name="ids" th:each="id : *{ids}" th:value="${id}">
+    <input type="hidden" th:field="*{fromRowMenu}">
+    <p th:if="*{ids.empty}" id="reject-nothing-selected">Select the expenses you want to reject first.</p> <!--.-->
+    <sl:form-errors autofocus/> <!--.-->
+    <sl:field th:field="*{reason}" th:unless="*{ids.empty}">
+        <sl:field-label>Reason</sl:field-label>
+        <sl:textarea rows="4" maxlength="500"/>
+        <sl:field-description
+                th:text="*{ids.size() == 1} ? 'Tell the employee what to change.' : |Rejects ${rejection.ids.size()} expenses with the same reason.|">
+            Tell the employee what to change.
+        </sl:field-description>
+        <sl:field-error/>
+    </sl:field>
+</form>
+----
+<.> Reject selected without a selection still opens the dialog, as it opens before the server answers. The body then asks to select the expenses first.
+<.> With a validation error, the form replaces itself. `autofocus` on `sl:form-errors` puts the focus on the first field with an error, so it is not lost with the swap.
+
+`RejectExpensesFormData` has the `ids`, the `reason` with `@NotBlank` and `@Size(max = RejectionReason.MAX_LENGTH)`, and `fromRowMenu`.
+
+.The reason for rejection
+image::2026/12/shadleaf-part-07-04-reject-dialog.png[link=/images/2026/12/shadleaf-part-07-04-reject-dialog.png]
+
+=== Rejecting
+
+The form inside the dialog makes the request, but the answer is for the table:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalController.java
+----
+@PostMapping(params = "decision=reject")
+public String doReject(@Valid @ModelAttribute("rejection") RejectExpensesFormData formData,
+                       BindingResult bindingResult,
+                       Pageable pageable,
+                       Principal principal,
+                       HtmxResponse htmxResponse,
+                       Model model) {
+    if (bindingResult.hasErrors()) {
+        model.addAttribute("pageUrl", pageUrl());
+        return "approvals/fragments :: reject-form"; //<.>
+    }
+
+    Username manager = Username.of(principal);
+    List<ExpenseId> ids = formData.toExpenseIds();
+    List<Expense> before = getExpensesToApprove.execute(manager, pageable).getContent();
+    List<Expense> expenses = rejectExpenses.execute(manager, ids, formData.toRejectionReason());
+    Toast toast = expenses.size() == 1
+            ? Toast.success("Expense rejected").withDescription(expenses.getFirst().getDescription())
+            : Toast.success(count(expenses) + " rejected");
+    htmxResponse.addTrigger("sl-dialog-close"); //<.>
+    htmxResponse.setRetarget("#approvals-results"); //<.>
+    htmxResponse.setReswap(HtmxReswap.outerHtml());
+    return results(manager, pageable, formData.isFromRowMenu() ? focusAfter(before, ids.getFirst()) : null, //<.>
+                   htmxResponse, model, toast);
+}
+----
+<.> The form with the error, in the dialog that stays open.
+<.> Closes the dialog. The event is dispatched on the form that made the request, inside the dialog.
+<.> `HX-Retarget` and `HX-Reswap` send the answer to the table, instead of to the form.
+<.> Where the focus goes. A dialog gives the focus back to the element that opened it. After Reject selected, that is the button, which the new results have again with the same id. From the menu of a row, the element that opened it is gone with the row, so the focus goes to the row in its place, as after an approve.
+
+That last point is why the form carries `fromRowMenu`.
+With a single expense selected, the number of ids is the same as from the menu of a row, but the focus should go back to Reject selected.
+
+Rejecting needs JavaScript, as the dialog does, just like deleting an expense in part 5.
+
+=== Testing the rejection
+
+`RejectionReasonTest` checks the value object, and `JpaExpenseRepositoryTest` checks that the reason is stored.
+In `ApprovalControllerTest`, the rejection from the menu of a row:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalControllerTest.java
+----
+@Test
+void testReject() throws Exception {
+    ExpenseId hotel = saveSubmitted(ALICE, "Hotel", LocalDate.of(2026, 11, 10));
+    ExpenseId taxi = saveSubmitted(BOB, "Taxi", LocalDate.of(2026, 11, 11));
+
+    MockHttpServletResponse response = mockMvc.perform(post("/approvals").with(csrf())
+                                                               .header("HX-Request", "true")
+                                                               .param("decision", "reject")
+                                                               .param("ids", hotel.asString())
+                                                               .param("reason", "  The receipt is missing  ")
+                                                               .param("fromRowMenu", "true"))
+            .andExpect(status().isOk())
+            .andExpect(view().name("approvals/index :: results"))
+            .andExpect(header().string("HX-Retarget", "#approvals-results"))
+            .andExpect(header().string("HX-Reswap", "outerHTML"))
+            .andExpect(model().attribute("focusExpense", taxi))
+            .andReturn().getResponse();
+
+    String trigger = response.getHeader("HX-Trigger");
+    assertThat(trigger).contains("\"sl-dialog-close\"", "\"sl-toast\"", "Expense rejected", "Hotel");
+    Expense expense = repository.getById(hotel);
+    assertThat(expense.getStatus()).isEqualTo(ExpenseStatus.REJECTED);
+    assertThat(expense.getRejectionReason()).isEqualTo(new RejectionReason("The receipt is missing")); //<.>
+    assertThat(repository.getById(taxi).getStatus()).isEqualTo(ExpenseStatus.SUBMITTED);
+}
+----
+<.> The `StringTrimmerEditor` of the controller trims the reason.
+
+Other tests check the form for the dialog, a reason that is only spaces, several expenses at once, and where the focus goes.
+
+=== The reason for the employee
+
+On the My expenses page, alice now sees that her expense is rejected, but not why.
+The reason is a sentence or two, too long for the table itself.
+A https://shadleaf.dev/current/components/popover/[popover] fits: a small panel that opens from a button, next to it, and closes again with Escape or a click elsewhere.
+
+The status cell gets a button next to the badge, only when there is a reason:
+
+[source,html]
+.src/main/resources/templates/expenses/fragments.html
+----
+<td>
+    <span class="inline-flex items-center gap-1">
+        <sl:badge th:variant="${statusVariants[expense.status]}">[[#{|ExpenseStatus.${expense.status}|}]]</sl:badge>
+        <sl:popover th:if="${expense.rejectionReason != null}" th:id="|expense-${expense.id.asString()}-rejection|"> <!--.-->
+            <sl:popover-trigger variant="ghost" size="icon-xs"
+                                th:aria-label="|Why ${expense.description} was rejected|"> <!--.-->
+                <sl:icon name="circle-alert"/>
+            </sl:popover-trigger>
+            <sl:popover-content align="start">
+                <sl:popover-header>
+                    <sl:popover-title>Reason for rejection</sl:popover-title> <!--.-->
+                    <sl:popover-description th:text="${expense.rejectionReason.value}">
+                        The receipt is missing
+                    </sl:popover-description>
+                </sl:popover-header>
+            </sl:popover-content>
+        </sl:popover>
+    </span>
+</td>
+----
+<.> `sl:popover` renders no element of its own. Its `id` goes to the content, and the trigger points to it with `popovertarget`. Every row needs its own id.
+<.> An icon button needs an `aria-label`. With the description in it, a screen reader user knows which expense it is about.
+<.> The title names the panel for a screen reader, and the description describes it.
+
+The popover is built on the Popover API of the browser, so it opens without JavaScript too.
+
+.Why the expense was rejected
+image::2026/12/shadleaf-part-07-05-rejection-reason.png[link=/images/2026/12/shadleaf-part-07-05-rejection-reason.png]
+
+
+== htmx after an expired session
+
+There is one more thing to take care of.
+Alice opens My expenses, goes for lunch, and comes back after the session expired.
+She types in the search field.
+What happens?
+
+Without extra configuration, Spring Security answers the htmx request the way it answers a browser:
+
+* The search is a `GET`. Spring Security redirects it to the login page. The `fetch` of htmx follows the redirect, and htmx swaps the login page into the table.
+* Submitting an expense is a `POST`. The CSRF token lived in the session that expired, so the `POST` fails with a `403`. htmx swaps the error page in where the answer should go.
+* After signing in, Spring Security sends the user to the request it saved before it asked to sign in. For an htmx request, that is a fragment, like the form of the edit sheet, rendered as a page of its own.
+
+htmx-spring-boot has an entry point and an access denied handler for this.
+Both answer an htmx request with an `HX-Redirect` header to the page the request was made from.
+The browser then loads that page as a normal navigation, Spring Security asks the user to sign in, and after signing in the user is back on that page:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/infrastructure/security/SecurityConfiguration.java
+----
+http.authorizeHttpRequests(auth -> auth
+                ...)
+        .formLogin(login -> login.loginPage("/login").permitAll())
+        .logout(logout -> logout.permitAll())
+        .exceptionHandling(exceptions -> exceptions
+                .authenticationEntryPoint(new HxRedirectToPageAuthenticationEntryPoint( //<.>
+                        new LoginUrlAuthenticationEntryPoint("/login")))
+                .accessDeniedHandler(new HxRedirectToPageAccessDeniedHandler())); //<.>
+----
+<.> For an htmx request without a user, this answers with `401` and `HX-Redirect`. It also removes the htmx request from the saved requests, so the user does not end up on a fragment after signing in. Every other request goes to the `LoginUrlAuthenticationEntryPoint`, which redirects to the login page as before.
+<.> For an htmx `POST` whose CSRF token is gone with the session, this answers with `403` and `HX-Redirect`. A wrong token, or a signed-in employee that opens the Approvals page, still gets a plain `403`, and our access denied page.
+
+The page is the one in the `HX-Current-URL` header that htmx sends, with its search and paging: `/expenses?q=taxi&page=1`.
+For a boosted link, it is the page that the link goes to.
+htmx follows `HX-Redirect` before it swaps anything, whatever the status of the answer.
+
+Whatever the user typed in a form that was not sent yet is lost.
+That can't be helped: the `POST` can't be sent again, as the CSRF token is gone.
+
+Shadleaf's https://shadleaf.dev/current/guides/spring-security/#htmx-after-the-session-expired[Spring Security guide] has more details.
+
+=== Testing an expired session
+
+For Spring Security, a request after the session expired looks like a request of somebody who never signed in: there is no user and no CSRF token.
+So a test can just leave out `@WithMockUser`.
+`SessionExpiryTest` sends such requests, with the headers htmx would send:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/infrastructure/security/SessionExpiryTest.java
+----
+@WebMvcTest(LoginController.class)
+@Import(SecurityConfiguration.class)
+class SessionExpiryTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Test
+    void htmxRequestIsSentToThePageItWasMadeFrom() throws Exception {
+        mockMvc.perform(get("/expenses")
+                                .header("HX-Request", "true")
+                                .header("HX-Target", "div#expenses-results")
+                                .header("HX-Current-URL", "http://localhost/expenses?q=taxi&page=1"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string("HX-Redirect", "/expenses?q=taxi&page=1"));
+    }
+
+    @Test
+    void htmxPostWithoutCsrfTokenIsSentToThePageItWasMadeFrom() throws Exception {
+        // The token lived in the session that expired
+        mockMvc.perform(post("/expenses/0b3c6e46-9a7e-4f2a-a7a4-6f6f4e0c1d2e/submit")
+                                .header("HX-Request", "true")
+                                .header("HX-Current-URL", "http://localhost/expenses?page=2"))
+                .andExpect(status().isForbidden())
+                .andExpect(header().string("HX-Redirect", "/expenses?page=2"));
+    }
+}
+----
+
+The controller of `/expenses` is not even part of the test: Spring Security answers before the request gets there.
+
+Other tests in the class check:
+
+* a boosted link
+* that the htmx request is not saved as the request to return to after signing in
+* that a normal request is still redirected to the login page
+* that a wrong CSRF token still gets a plain `403`
+* that an employee is still denied the Approvals page
+
+To try it in the browser, sign in, restart the application to lose the session, and type in the search field.
+The browser shows the login page, and after signing in, you're back on My expenses.
+
+== Going further
+
+Two topics fall outside this part and the previous one, but you may need them in a real application.
+Shadleaf has a guide for each:
+
+* https://shadleaf.dev/current/guides/csp/[Content-Security-Policy]: Spring Security sends no `Content-Security-Policy` header by default. If you add one, the guide shows how to keep it strict, without `'unsafe-inline'`. The only inline code that Shadleaf renders is the theme script in our layout, which a nonce or a hash can allow.
+* https://shadleaf.dev/current/guides/oauth2/[Signing in with OAuth2]: users that sign in with Keycloak or GitHub instead of a login form of our own. The user menu then also shows their name, email address and picture. The guide also covers htmx after an expired session with OAuth2 login.
+
+== Conclusion
+
+In this part, managers got an Approvals page.
+They approve or reject expenses a few at once with the row selection of the table, or one by one from the menu of a row.
+A rejected expense shows the reason in a popover, and htmx requests after an expired session lead to the login page instead of breaking the page.
+
+In the next part, we will learn about file uploads by attaching receipts to expenses.
+
+See https://github.com/wimdeblauwe/blog-example-code/tree/part-7/spendleaf[spendleaf] on GitHub for the full sources of this part.
+
+If you have any questions or remarks, feel free to post a comment at https://github.com/wimdeblauwe/wimdeblauwe.com/discussions[GitHub discussions].
