@@ -1,0 +1,789 @@
+---
+title: "Building an application with Shadleaf - part 5"
+date: 2026-12-14
+draft: false
+tags: ["thymeleaf", "spring-boot", "htmx"]
+keywords: []
+description: "Part 5 of the Shadleaf component library tutorial showing how to edit and delete expenses with a sheet, an alert dialog and toasts from the server with htmx"
+---
+:imagesdir: /images
+:icons: font
+:table-caption!:
+:2c: ::
+:underscore: _
+
+In https://www.wimdeblauwe.com/blog/2026/12/07/building-an-application-with-shadleaf---part-4/[part 4] of _Building an application with Shadleaf_, we turned the expenses page into a live table with htmx.
+Searching, filtering, sorting and paging all happen without a page load, but editing or deleting an expense still takes the user away from the list.
+In this part, we will edit and delete expenses without leaving the list.
+
+<!--more-->
+
+We start with a menu of actions on every row of the table.
+The Edit action opens the expense in a sheet that slides in from the side of the screen, with the same form we built in https://www.wimdeblauwe.com/blog/2026/11/30/building-an-application-with-shadleaf---part-3/[part 3].
+Validation errors show up inside the sheet, and after a successful save, only the row of that expense is updated in the table.
+The Delete action first asks for confirmation in an alert dialog.
+In both cases, the server's response closes the sheet or the dialog and shows a toast, through a single response header.
+
+== Upgrading to Shadleaf 1.2.0
+
+Since part 1, we have used Shadleaf 1.0.2.
+In the meantime, Shadleaf 1.1.0 and 1.2.0 were released, so we start this part by updating the version in the `pom.xml`:
+
+[source,xml]
+.pom.xml
+----
+<dependency>
+    <groupId>io.github.wimdeblauwe</groupId>
+    <artifactId>shadleaf-spring-boot-starter</artifactId>
+    <version>1.2.0</version>
+</dependency>
+----
+
+Nothing else needs to change: the application builds and the pages render as before.
+
+One fix in https://github.com/wimdeblauwe/shadleaf/releases/tag/1.1.0[1.1.0] is important for this part.
+A dialog or a sheet can be closed by the server's response, and with htmx 4, it now closes before htmx swaps in the new content.
+The page behind an open modal dialog is inert, so as long as the sheet stayed open, htmx could not move the focus anywhere on the page.
+Because the sheet is now closed first, htmx can put the focus back on the button that opened it, even when the response replaced that button with a new one.
+That is exactly what happens when we save an expense in the sheet and swap in the updated row of the table.
+
+Version https://github.com/wimdeblauwe/shadleaf/releases/tag/1.2.0[1.2.0] adds new components, like `progress`, `item` and `code-block`, and `success`, `info` and `warning` variants for the badge and the alert.
+It also colors toasts by their variant.
+See the https://github.com/wimdeblauwe/shadleaf/releases[release notes] for all the changes.
+
+== A menu of actions per row
+
+We want the user to be able to act upon an expense.
+Either edit it or delete it.
+A nice way to do this, especially if you might have many actions in the future, is to give each row of the table a menu with the actions for that expense.
+The menu goes in a new last column of the table.
+
+=== The column header
+
+The new column needs a header cell, like every other column:
+
+[source,html]
+.src/main/resources/templates/expenses/index.html
+----
+<thead ...>
+<tr>
+    <sl:table-head sort="description">Description</sl:table-head>
+    ...
+    <sl:table-head sort="status">Status</sl:table-head>
+    <th data-align="end"><span class="sl-sr-only">Actions</span></th> <!--.-->
+</tr>
+</thead>
+----
+<.> A plain `<th>`, as the column is not sortable.
+
+There is nothing to show above a column of menu buttons, but the header cell still needs a name.
+A screen reader reads the name of the column with every cell in it.
+The `sl-sr-only` class hides the text on the screen, but keeps it for a screen reader.
+If you would rather have 'Actions' visible in the table header, leave out that class.
+
+=== The menu
+
+In the last cell of each row, we add a https://shadleaf.dev/current/components/dropdown-menu/[`<sl:dropdown-menu>`]:
+
+[source,html]
+.src/main/resources/templates/expenses/index.html
+----
+<tr th:each="expense : ${page}" th:id="|expense-${expense.id.asString()}|">
+    ...
+    <td data-align="end">
+        <sl:dropdown-menu th:id="|expense-${expense.id.asString()}-actions|"> <!--.-->
+            <sl:dropdown-menu-trigger variant="ghost" size="icon-sm"
+                                      th:aria-label="|Actions for ${expense.description}|"> <!--.-->
+                <sl:icon name="ellipsis"/>
+            </sl:dropdown-menu-trigger>
+            <sl:dropdown-menu-content align="end"> <!--.-->
+                <sl:dropdown-menu-item as="a" th:href="@{/expenses/{id}(id=${expense.id.asString()})}"> <!--.-->
+                    <sl:icon name="pencil"/>Edit
+                </sl:dropdown-menu-item>
+                <sl:dropdown-menu-separator/>
+                <sl:dropdown-menu-item variant="destructive"> <!--.-->
+                    <sl:icon name="trash-2"/>Delete
+                </sl:dropdown-menu-item>
+            </sl:dropdown-menu-content>
+        </sl:dropdown-menu>
+    </td>
+</tr>
+----
+<.> Every menu needs an `id`. We build it from the id of the expense, so each row has its own.
+<.> The trigger is an icon button. As it has no text, the `aria-label` names it after the row.
+<.> The menu lines up with the end of its button. The button is in the last column, so a menu that starts at the button would stick out past the table.
+<.> Edit links to the edit page from part 3.
+<.> Delete is a button, the default for an `<sl:dropdown-menu-item>`, as it does not go to another page. It does nothing yet: at the end of this part, it opens a dialog that asks for confirmation.
+
+Don't forget to update the `colspan` of the `<sl:table-empty>` from `6` to `7`, so the "No expenses found" message still spans the whole table.
+
+.Menu with Edit and Delete items
+image::2026/12/shadleaf-part-05-01-row-menu.webp[link=/images/2026/12/shadleaf-part-05-01-row-menu.webp]
+
+=== The id of the menu
+
+Shadleaf derives the id of the trigger from the id of the menu: `expense-<id>-actions-trigger`.
+We don't use it yet, but we will need it soon.
+When we save an expense in the sheet, we replace its row in the table, and with it, the menu button that opened the sheet.
+htmx puts the focus back on the element that had it before a swap by looking for an element with the same id.
+Because the id is built from the expense, the new button in the new row has the same id as the old one, so the focus ends up where the user left it.
+
+=== Named after the row
+
+Without the `aria-label`, a screen reader user who tabs through the table hears "button, menu" for every row, with no way to tell them apart.
+With the label, they hear "Actions for Hotel Ghent, 2 nights", followed by the fact that it opens a menu.
+
+== Editing in a sheet
+
+The Edit item still leads to the edit page from part 3.
+A nice, modern way of letting the user edit something small is a side sheet.
+In this part, we will put the edit form in such a side sheet.
+It slides in from the side of the screen, keeping the table visible behind it.
+
+=== The sheet on the page
+
+Add the sheet to the page with the table right away, but keep it closed and empty:
+
+[source,html]
+.src/main/resources/templates/expenses/index.html
+----
+<div id="page-content">
+    <form id="expenses-search" ...>
+        ...
+    </form>
+
+    <div id="expenses-results" th:fragment="results" ...>
+        ...
+    </div>
+
+    <sl:sheet id="expense-edit" class="sm:max-w-xl"> <!--.-->
+        <sl:sheet-header>
+            <sl:sheet-title>Edit expense</sl:sheet-title>
+        </sl:sheet-header>
+        <sl:sheet-body/> <!--.-->
+        <sl:sheet-footer show-close-button> <!--.-->
+            <sl:button type="submit" form="expense-sheet-form">Save expense</sl:button> <!--.-->
+        </sl:sheet-footer>
+    </sl:sheet>
+</div>
+----
+<.> The sheet is outside of `#expenses-results`, so a search or a sort link never replaces it.
+<.> The body is where htmx loads the form. Shadleaf gives its content the id `expense-edit-body`, derived from the id of the sheet.
+<.> `show-close-button` adds a Close button next to our own action.
+<.> To have the submit button act on the form that we will load into the sheet body, we need to refer to it with the `form` attribute.
+This is because the button is not inside the form.
+
+A sheet is three-quarters of the screen wide, up to `24rem`.
+That is too narrow for the amount and the date next to each other, so `sm:max-w-xl` makes it wider.
+Because Spendleaf uses the https://shadleaf.dev/current/guides/tailwind/#embedded[embedded bundle of Shadleaf] in its own Tailwind build, a utility class is all it takes.
+
+=== The form as a fragment
+
+The sheet needs the same fields as the edit page, but without the card and the buttons around them.
+We turn the fields into a fragment in `edit.html`:
+
+[source,html]
+.src/main/resources/templates/expenses/edit.html
+----
+<form id="expense-form" th:object="${expense}" method="post" novalidate ...>
+    <sl:card>
+        <sl:card-content>
+            <sl:field-group th:fragment="fields"> <!--.-->
+                <sl:form-errors show="all" autofocus/>
+                <sl:field th:field="*{description}">
+                    ...
+                </sl:field>
+                ...
+            </sl:field-group>
+        </sl:card-content>
+        <sl:card-footer class="justify-end gap-2">
+            ...
+        </sl:card-footer>
+    </sl:card>
+</form>
+----
+<.> Add `th:fragment="fields"` so we can refer to the fragment.
+
+The form for the sheet goes in a new template, `fragments.html`:
+
+[source,html]
+.src/main/resources/templates/expenses/fragments.html
+----
+<form th:fragment="sheet-form" id="expense-sheet-form" th:object="${expense}" method="post" novalidate
+      th:action="@{/expenses/{id}(id=${expense.id})}"
+      hx:post="@{/expenses/{id}(id=${expense.id})}" hx-target="this" hx-swap="outerHTML"> <!--.-->
+    <sl:field-group th:replace="~{expenses/edit :: fields}"></sl:field-group> <!--.-->
+</form>
+----
+<.> htmx posts the form, and the answer replaces the form itself.
+<.> The same fields as on the edit page, with the same validation and the same error messages.
+
+The sheet form can't go in `edit.html` next to the other form, because `edit.html` also renders the New expense page, and that page would then show both forms.
+
+=== Opening the sheet
+
+The Edit item gets an `hx:get` for the same URL as its link, with the body of the sheet as its target:
+
+[source,html]
+.src/main/resources/templates/expenses/index.html
+----
+<sl:dropdown-menu-item as="a" th:href="@{/expenses/{id}(id=${expense.id.asString()})}"
+                       hx:get="@{/expenses/{id}(id=${expense.id.asString()})}"
+                       hx-target="#expense-edit-body">
+    <sl:icon name="pencil"/>Edit
+</sl:dropdown-menu-item>
+----
+
+We do the same for the description in the first column, which links to the same edit page.
+
+So to be clear, setting `hx-target` to the id of the side sheet plus `-body` (`#expense-edit-body` in this example) tells htmx where to put the form.
+
+When htmx sends a request with the body of a sheet as its target, Shadleaf opens the sheet right away.
+While the request is running, a spinner covers the body.
+It only shows after 200 ms, so a quick answer doesn't flicker.
+When the form arrives, the focus moves to its first field.
+
+.Editing an expense through the side sheet
+image::2026/12/shadleaf-part-05-02-edit-sheet.webp[link=/images/2026/12/shadleaf-part-05-02-edit-sheet.webp]
+
+Closing the sheet empties the body again, so the next expense never shows the previous one while it loads.
+
+=== Only the form for the sheet
+
+The controller now has to answer the same URL in two ways: with the whole edit page, or with only the form for the sheet.
+
+In part 4, we checked the `HX-Target` header to know if htmx wanted only the results.
+We do the same here, with a small helper that compares the id of the target:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+@GetMapping("/{id}")
+public String editExpenseForm(@PathVariable UUID id, HtmxRequest htmxRequest, Model model) {
+    Expense expense = getExpense.execute(new ExpenseId(id));
+    model.addAttribute("expense", EditExpenseFormData.fromExpense(expense));
+    model.addAttribute("editMode", EditMode.UPDATE);
+    if (targets(htmxRequest, "expense-edit-body")) {
+        return "expenses/fragments :: sheet-form";
+    }
+    return "expenses/edit";
+}
+
+/**
+ * Whether htmx sent the request to swap its answer into the element with the given id.
+ */
+private static boolean targets(HtmxRequest htmxRequest, String id) {
+    return htmxRequest.isHtmxRequest()
+           && htmxRequest.getTarget() != null
+           && id.equals(htmxRequest.getTargetElementId());
+}
+----
+
+htmx sends `HX-Target: div#expense-edit-body`, and `getTargetElementId()` of htmx-spring-boot returns the part after the `#`.
+
+Any other request still gets the whole page, like a boosted link to `/expenses/<id>` or a reload of that URL.
+
+=== Validation errors in the sheet
+
+The form in the sheet posts to the same URL as the edit page.
+When the form has errors, the controller answers with the form again:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+@PostMapping("/{id}")
+public String doEditExpense(@PathVariable UUID id,
+                            @Valid @ModelAttribute("expense") EditExpenseFormData formData,
+                            BindingResult bindingResult,
+                            HtmxRequest htmxRequest,
+                            HtmxResponse htmxResponse,
+                            Model model,
+                            RedirectAttributes redirectAttributes) {
+    boolean fromSheet = targets(htmxRequest, "expense-sheet-form"); //<.>
+    if (bindingResult.hasErrors()) {
+        model.addAttribute("editMode", EditMode.UPDATE);
+        if (fromSheet) {
+            return "expenses/fragments :: sheet-form"; //<.>
+        }
+        return "expenses/edit";
+    }
+    ...
+}
+----
+<.> The form has `hx-target="this"`, so htmx sends `HX-Target: form#expense-sheet-form`.
+<.> The form replaces itself, with the errors from the `BindingResult`. The sheet stays open.
+
+`<sl:form-errors autofocus/>` in the fields moves the focus to the errors, like it does on the edit page in part 3.
+
+image::2026/12/shadleaf-part-05-03-edit-sheet-errors.webp[link=/images/2026/12/shadleaf-part-05-03-edit-sheet-errors.webp]
+
+== Updating only the changed row
+
+After a successful save, the edit page redirects back to the list.
+In the sheet, we don't want to reload anything: the sheet should close, and only the row of the expense should change in the table.
+
+=== The row as a fragment
+
+To render a single row, we move the `<tr>` from `index.html` into `fragments.html`:
+
+[source,html]
+.src/main/resources/templates/expenses/fragments.html
+----
+<table>
+    <tr th:fragment="row" th:id="|expense-${expense.id.asString()}|"
+        th:attr="hx-swap-oob=${oob == true ? 'true' : null}"> <!--.-->
+        <td>
+            <a th:href="@{/expenses/{id}(id=${expense.id.asString()})}" th:text="${expense.description}"
+               hx:get="@{/expenses/{id}(id=${expense.id.asString()})}" hx-target="#expense-edit-body"
+               class="font-medium hover:underline">Hotel Ghent, 2 nights</a>
+        </td>
+        ...
+        <td>
+            <sl:badge th:variant="${statusVariants[expense.status]}">[[#{|ExpenseStatus.${expense.status}|}]]</sl:badge> <!--.-->
+        </td>
+        <td data-align="end">
+            <sl:dropdown-menu th:id="|expense-${expense.id.asString()}-actions|">
+                ...
+            </sl:dropdown-menu>
+        </td>
+    </tr>
+</table>
+
+<th:block th:fragment="row-oob" th:with="expense=${updatedExpense}, oob=true"> <!--.-->
+    <tr th:replace="~{expenses/fragments :: row}"></tr>
+</th:block>
+----
+<.> `hx-swap-oob="true"` makes the row an out-of-band swap, but only when it is rendered on its own.
+<.> The status variants now come from the model, see below.
+<.> The fragment the controller renders after a save: the row, with `oob` set.
+
+The `<table>` around the row is only there to keep the HTML valid.
+The fragment selector picks the `<tr>` inside it.
+
+In part 2, the map of status variants was a `th:with` on the `<tbody>`.
+The row is now rendered in two places, the page and the answer to a save, so the map moves to the controller, next to the `categories` and `statuses`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+@ModelAttribute("statusVariants")
+public Map<ExpenseStatus, String> statusVariants() {
+    // The variant of the <sl:badge> that shows the status of an expense
+    return Map.of(ExpenseStatus.DRAFT, "outline",
+                  ExpenseStatus.SUBMITTED, "secondary",
+                  ExpenseStatus.APPROVED, "default",
+                  ExpenseStatus.REJECTED, "destructive");
+}
+----
+
+Spring calls a `@ModelAttribute` method before every request this controller handles, so the map is in the model for both.
+The keys are the enum values themselves, so the template looks up `statusVariants[expense.status]`, without `.name()`.
+
+In `index.html`, the table renders a row per expense with the fragment:
+
+[source,html]
+.src/main/resources/templates/expenses/index.html
+----
+<tbody>
+<th:block th:each="expense : ${page}"> <!--.-->
+    <tr th:replace="~{expenses/fragments :: row}"></tr>
+</th:block>
+<sl:table-empty colspan="7" th:if="${page.empty}">
+    ...
+</sl:table-empty>
+</tbody>
+----
+<.> `th:replace` runs before `th:each` when they are on the same element, so put the loop in a `th:block` around it.
+
+Note also how using the `row` fragment makes our `index.html` so much nicer code-wise.
+Easier to read, easier to understand and htmx ready.
+What is there not to like? :-)
+
+=== Out-of-band swaps
+
+Normally, htmx swaps the answer into the target of the request.
+An element with `hx-swap-oob="true"` is different: htmx takes it out of the answer and swaps it in place of the element with the same id on the page, wherever that is.
+
+So the answer to a save is only the row, and htmx replaces the `<tr id="expense-...">` of that expense in the table.
+
+[NOTE]
+====
+A `<tr>` can't stand on its own in HTML, which made this tricky in htmx 2: a row in an answer needed a `<template>` around it.
+htmx 4 fixes this by parsing every answer that is not a whole page inside a `<template>` element, so a bare `<tr>` arrives in one piece.
+====
+
+=== Closing the sheet and showing a toast
+
+The rest of the controller method handles the successful save:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+Expense expense = editExpense.execute(new ExpenseId(id), formData.toParameters());
+Toast toast = Toast.success("Expense updated").withDescription(expense.getDescription());
+if (fromSheet) {
+    htmxResponse.addTrigger("sl-dialog-close"); //<.>
+    htmxResponse.addTrigger("sl-toast", toast); //<.>
+    htmxResponse.setReswap(HtmxReswap.none()); //<.>
+    model.addAttribute("updatedExpense", expense); //<.>
+    return "expenses/fragments :: row-oob";
+}
+redirectAttributes.addFlashAttribute("toasts", List.of(toast)); //<.>
+return "redirect:/expenses";
+----
+<.> Closes the sheet.
+<.> Shows the toast.
+<.> htmx does not swap the answer into the form, the target of the request. It only swaps the out-of-band row. The form disappears with the sheet: when the sheet closes, Shadleaf empties its body. htmx 4 would not swap anything here anyway, as the answer only holds out-of-band content, but the header makes it explicit.
+<.> The model already has an `expense`: the form data. The saved expense gets a name of its own in the `Model`, which the `row-oob` fragment uses.
+<.> The edit page keeps the redirect with a flash attribute from part 3.
+
+Both triggers end up in a single `HX-Trigger` response header:
+
+[source]
+----
+HX-Trigger: {"sl-dialog-close":null,"sl-toast":{"title":"Expense updated","description":"Taxi to the airport","variant":"success","duration":null}}
+----
+
+htmx dispatches each of them as an event on the element that sent the request, the form in the sheet.
+The sheet listens for `sl-dialog-close` and closes.
+The toaster listens for `sl-toast` and shows the toast.
+
+It is the same toast as in part 3, but it arrives in another way.
+After a redirect, there is a new page to render the toast in, so a flash attribute works.
+After an htmx request, there is no new page, so the toast travels in a header.
+
+.Toast after update is saved
+image::2026/12/shadleaf-part-05-04-row-updated.webp[link=/images/2026/12/shadleaf-part-05-04-row-updated.webp]
+
+=== Where the focus goes
+
+The menu puts the focus back on its trigger when the user chooses Edit, so the sheet returns the focus to that trigger when it closes.
+The out-of-band swap then replaces the row, and with it, the trigger.
+
+This is where the id from the row menu section comes in.
+htmx remembers the id of the element that has the focus, and after the swap, it focuses the element with that id again.
+The new row has a trigger with the same id, so the keyboard user is back on the menu button of the row they just edited.
+
+=== A row that no longer fits
+
+The row stays where it is, even if the change means it no longer belongs there.
+If the table is sorted by amount and the user changes the amount, the row keeps its place.
+If the user searched for "hotel" and renamed the expense to "Taxi", the row stays visible.
+
+I think this is the right behavior.
+A row that moves to another page, or disappears, right after you edited it, is confusing.
+The next search, sort or page puts everything in its place again.
+
+== Deleting an expense
+
+The Delete item in the menu still does nothing.
+Deleting an expense can't be undone, so we ask first, in an https://shadleaf.dev/current/components/alert-dialog/[`<sl:alert-dialog>`].
+An alert dialog is a dialog that waits for an answer: a click outside does not close it, only Cancel, Delete or the Escape key do.
+
+=== A place for the dialog
+
+The dialog is not on the page from the start.
+The server renders it when the user chooses Delete, for the expense of that row.
+htmx needs a place to put it, so we add an empty element to the layout, just before the toaster:
+
+[source,html]
+.src/main/resources/templates/layout/main.html
+----
+</sl:sidebar-provider>
+<div id="modal-root"></div>
+<sl:toaster>
+----
+
+It is in the layout, and not on the expenses page, so every page can use it for a dialog of its own.
+
+=== Opening the dialog
+
+The Delete item fetches the dialog with `hx:get`:
+
+[source,html]
+.src/main/resources/templates/expenses/fragments.html
+----
+<sl:dropdown-menu-item variant="destructive"
+                       hx:get="@{/expenses/{id}/delete(id=${expense.id.asString()})}"
+                       hx-target="#modal-root"> <!--.-->
+    <sl:icon name="trash-2"/>Delete
+</sl:dropdown-menu-item>
+----
+<.> Asks the server for the dialog of this expense, and puts the answer inside the empty `modal-root` element of the layout.
+
+The controller renders the dialog for the expense:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+@GetMapping("/{id}/delete")
+public String deleteExpenseDialog(@PathVariable UUID id, HtmxRequest htmxRequest, Model model) {
+    model.addAttribute("expense", getExpense.execute(new ExpenseId(id)));
+    model.addAttribute("pageUrl", pageUrl(htmxRequest)); //<.>
+    return "expenses/fragments :: delete-dialog";
+}
+----
+<.> The address that the Delete button in the dialog posts to. More on that in a moment.
+
+=== The dialog
+
+The dialog is a fragment in `fragments.html`, next to the row:
+
+[source,html]
+.src/main/resources/templates/expenses/fragments.html
+----
+<sl:alert-dialog th:fragment="delete-dialog" id="expense-delete" size="sm" open> <!--.-->
+    <sl:alert-dialog-header>
+        <sl:alert-dialog-media variant="destructive"><sl:icon name="trash-2"/></sl:alert-dialog-media>
+        <sl:alert-dialog-title th:text="|Delete ${expense.description}?|">Delete Hotel Ghent, 2 nights?</sl:alert-dialog-title>
+        <sl:alert-dialog-description>The expense is deleted for good. This can't be undone.</sl:alert-dialog-description>
+    </sl:alert-dialog-header>
+    <sl:alert-dialog-footer>
+        <sl:alert-dialog-cancel/> <!--.-->
+        <sl:button variant="destructive" name="delete" th:value="${expense.id.asString()}"
+                   hx:post="${pageUrl}" hx-target="#expenses-results" hx-swap="outerHTML">Delete</sl:button> <!--.-->
+    </sl:alert-dialog-footer>
+</sl:alert-dialog>
+----
+<.> `open` shows the dialog as a modal as soon as htmx puts it on the page.
+<.> The Cancel button closes the dialog. It also gets the focus when the dialog opens, so pressing Enter by accident does not delete anything.
+<.> htmx sends the `name` and `value` of the button that makes the request, so the request has a parameter that says which expense to delete: `delete=<id>`. The answer replaces the results of the page: the table and the pagination below it.
+
+.Alert dialog asking to confirm the delete
+image::2026/12/shadleaf-part-05-05-delete-dialog.webp[link=/images/2026/12/shadleaf-part-05-05-delete-dialog.webp]
+
+=== Posting to the page's own address
+
+The obvious choice for the Delete button would be `hx:delete="/expenses/{id}"`, with an answer that removes the row from the table.
+That leaves the rest of the results behind, though.
+The pagination still says "1–10 of 23", and the page shows 9 expenses instead of 10, until the user sorts or pages again.
+
+So the answer to a delete is the whole `#expenses-results`, as it is after a search, a sort or a page change.
+That brings its own problem.
+In part 4, we saw that the sort and page links in the results are built from the address of the request that rendered them.
+The answer to a `DELETE /expenses/{id}` would have sort links to `/expenses/{id}?sort=...` in the table header.
+
+[NOTE]
+====
+What if we keep `hx:delete="/expenses/{id}"`, and send `#expenses-results` along as an out-of-band swap?
+That does not help: the server still renders the results for the `DELETE /expenses/{id}` request, so the sort and page links still point to `/expenses/{id}?sort=...`.
+How htmx swaps the answer in makes no difference to the links inside it.
+
+Setting the address in the browser with an `HX-Replace-Url` response header does not fix it either.
+The header changes the address bar after the links are rendered, not the links themselves.
+====
+
+The solution is to post to the address of the page itself, with its search, sort and page: `/expenses?q=taxi&sort=amount,desc&page=1`.
+The links in the answer are then built from the same address as the page, and the server knows which page of results to render after the delete.
+
+The controller knows that address from the request for the dialog.
+htmx sends the address of the page in the `HX-Current-URL` header with every request:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+/**
+ * The address of the page that asks to delete, with its search, sort and page: {@code /expenses?q=taxi&page=1}.
+ * htmx sends it in the {@code HX-Current-URL} header.
+ */
+private static String pageUrl(HtmxRequest htmxRequest) {
+    String currentUrl = htmxRequest.getCurrentUrl();
+    String query = currentUrl != null ? UriComponentsBuilder.fromUriString(currentUrl).build().getQuery() : null; //<.>
+    return UriComponentsBuilder.fromPath("/expenses").query(query).build().toUriString(); //<.>
+}
+----
+<.> The header has the full URL, like `http://localhost:8080/expenses?q=taxi&page=1`. We only need the query string.
+<.> The path is always `/expenses`, the only page with a Delete action.
+
+Because the search form pushes its URL to the browser history, as we did in part 4, the header always has the current search, sort and page.
+
+=== Deleting the expense
+
+Now that the delete is a `POST /expenses` with a `delete` parameter, we can tell it apart from other posts with the `params` attribute of `@PostMapping`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+@PostMapping(params = "delete") //<.>
+public String doDeleteExpense(@RequestParam("delete") UUID id,
+                              @ModelAttribute("search") ExpenseSearchFormData search, //<.>
+                              @SortDefault(sort = "date", direction = Sort.Direction.DESC) Pageable pageable,
+                              HtmxResponse htmxResponse,
+                              Model model) {
+    ExpenseFilter filter = search.toFilter();
+    List<Expense> before = getExpenses.execute(filter, withStableOrder(pageable)).getContent(); //<.>
+    Expense expense = deleteExpense.execute(new ExpenseId(id));
+    Page<Expense> page = getExpenses.execute(filter, withStableOrder(pageable));
+    if (page.isEmpty() && page.getNumber() > 0) {
+        // The deleted expense was the only one on the last page: show the page before it
+        page = getExpenses.execute(filter, withStableOrder(pageable.withPage(page.getTotalPages() - 1)));
+        htmxResponse.setReplaceUrl(ServletUriComponentsBuilder.fromCurrentRequest() //<.>
+                                           .replaceQueryParam("page", page.getNumber())
+                                           .build()
+                                           .toUriString());
+    }
+    model.addAttribute("page", page);
+    model.addAttribute("focusExpense", focusAfter(before, expense.getId(), page)); //<.>
+
+    htmxResponse.addTrigger("sl-dialog-close"); //<.>
+    htmxResponse.addTrigger("sl-toast", Toast.success("Expense deleted").withDescription(expense.getDescription()));
+    return "expenses/index :: results"; //<.>
+}
+----
+<.> Only a `POST /expenses` that has a `delete` parameter ends up here.
+<.> The search, sort and page come from the query string, exactly as for the `index` method.
+<.> The expenses as the page shows them before the delete. We need them to know where the focus should go.
+<.> Deleting the only expense on the last page leaves an empty page. We show the page before it instead, and the `HX-Replace-Url` header updates the address in the browser, so a reload shows the same page.
+<.> The expense whose menu button gets the focus. See below.
+<.> The same two triggers as for the sheet: close the dialog and show a toast.
+<.> The answer is the `results` fragment from part 4.
+
+The delete itself is a new use case, `DeleteExpense`, with a `delete` method on the `ExpenseRepository`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/usecase/DeleteExpense.java
+----
+@UseCase
+public class DeleteExpense {
+    private final ExpenseRepository repository;
+
+    public DeleteExpense(ExpenseRepository repository) {
+        this.repository = repository;
+    }
+
+    /**
+     * Deletes the expense, and returns it, so the caller can say what was deleted.
+     */
+    public Expense execute(ExpenseId id) {
+        Expense expense = repository.getById(id);
+        repository.delete(expense);
+        return expense;
+    }
+}
+----
+
+The dialog only closes on an event from inside it.
+htmx dispatches the events of `HX-Trigger` on the element that made the request, and that is the Delete button in the dialog, so `sl-dialog-close` reaches it.
+
+.Toast after the expense is deleted
+image::2026/12/shadleaf-part-05-06-expense-deleted.webp[link=/images/2026/12/shadleaf-part-05-06-expense-deleted.webp]
+
+=== Where the focus goes
+
+When the dialog closes, it gives the focus back to the menu button that opened it.
+After an edit, htmx found a new button with the same id in the new row.
+After a delete, there is no such button: its row is gone.
+The focus would fall back to the top of the page, and a keyboard user would have to tab all the way back to the table.
+
+Instead, we put the focus on the menu button of the expense that takes the place of the deleted one:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+/**
+ * The expense whose menu button gets the focus after a delete: the one now in the place of the deleted expense,
+ * or the last one on the page when the deleted expense was the last. {@code null} when the page is empty.
+ */
+private static @Nullable ExpenseId focusAfter(List<Expense> before, ExpenseId deleted, Page<Expense> after) {
+    if (after.isEmpty()) {
+        return null;
+    }
+    int index = before.stream().map(Expense::getId).toList().indexOf(deleted);
+    return after.getContent().get(Math.min(Math.max(index, 0), after.getNumberOfElements() - 1)).getId();
+}
+----
+
+If the user deletes the third row, the focus goes to the new third row: the expense that was fourth before.
+If they delete the last row, it goes to the row before it.
+
+The row fragment gives that menu button the `autofocus` attribute:
+
+[source,html]
+.src/main/resources/templates/expenses/fragments.html
+----
+<sl:dropdown-menu-trigger variant="ghost" size="icon-sm"
+                          th:aria-label="|Actions for ${expense.description}|"
+                          th:autofocus="${expense.id == focusExpense}">
+    <sl:icon name="ellipsis"/>
+</sl:dropdown-menu-trigger>
+----
+
+htmx focuses the first element with `autofocus` in the content it swaps in.
+For a normal page load, or after an edit, there is no `focusExpense` in the model, so no button gets the attribute.
+
+The toast is announced by screen readers, so the user hears that the expense was deleted, and can go on from the next row.
+
+=== Deleting the last expense
+
+When the user deletes their very last expense, the results show the "No expenses yet" card from part 4.
+However, because we only replace `#expenses-results`, the search form and the New expense button remain in the header.
+
+We can remove both with out-of-band swaps.
+First, the button in the header gets an `id`, so htmx can find it:
+
+[source,html]
+.src/main/resources/templates/expenses/index.html
+----
+<th:block th:ref="actions">
+    <sl:button id="new-expense" as="a" th:href="@{/expenses/create}"
+               th:unless="${page.totalElements == 0 and search.isEmpty()}">New expense</sl:button>
+</th:block>
+----
+
+The search form already has the id `expenses-search`.
+In `fragments.html`, a new fragment holds the results, with two empty elements after them:
+
+[source,html]
+.src/main/resources/templates/expenses/fragments.html
+----
+<th:block th:fragment="last-expense-deleted">
+    <div th:replace="~{expenses/index :: results}"></div> <!--.-->
+    <div id="expenses-search" hx-swap-oob="delete"></div> <!--.-->
+    <div id="new-expense" hx-swap-oob="delete"></div>
+</th:block>
+----
+<.> The same results as after any other delete.
+<.> `hx-swap-oob="delete"` removes the element with the same id from the page. What is inside the element in the answer does not matter, so it can be an empty `<div>`, even if the element it removes is a form.
+
+The controller uses that fragment when no expenses are left:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/web/ExpenseController.java
+----
+htmxResponse.addTrigger("sl-dialog-close");
+htmxResponse.addTrigger("sl-toast", Toast.success("Expense deleted").withDescription(expense.getDescription()));
+if (page.getTotalElements() == 0 && search.isEmpty()) { //<.>
+    // The last expense is gone: the page shows "No expenses yet", without the search and the New expense
+    // button in the header, as a page load would
+    model.addAttribute("lastExpenseDeleted", true);
+    return "expenses/fragments :: last-expense-deleted";
+}
+return "expenses/index :: results";
+----
+<.> The same check as `noExpensesYet` in the template. If the user searched, and deleted the last expense that matches, the page shows "No expenses found" and keeps the search form, so the user can clear the search.
+
+With no rows left, there is also no menu button to put the focus on.
+The New expense button in the card is the obvious next step, so it gets the focus:
+
+[source,html]
+.src/main/resources/templates/expenses/index.html
+----
+<sl:empty-content>
+    <sl:button as="a" th:href="@{/expenses/create}"
+               th:autofocus="${lastExpenseDeleted == true}">New expense</sl:button>
+</sl:empty-content>
+----
+
+The `== true` is needed because `lastExpenseDeleted` is only in the model after the last delete.
+On a normal page load, the expression is `null == true`, which is `false`.
+
+== Conclusion
+
+In this part, we made it possible to edit and delete expenses without leaving the list.
+The edit happens in a side sheet, and the delete shows a confirmation dialog first.
+
+In the next part, we will add users and roles with Spring Security: employees see their own expenses, and managers approve the expenses of their team.
+
+See https://github.com/wimdeblauwe/blog-example-code/tree/part-5/spendleaf[spendleaf] on GitHub for the full sources of this part.
+
+If you have any questions or remarks, feel free to post a comment at https://github.com/wimdeblauwe/wimdeblauwe.com/discussions[GitHub discussions].
