@@ -24,10 +24,10 @@ Validation errors show up inside the sheet, and after a successful save, only th
 The Delete action first asks for confirmation in an alert dialog.
 In both cases, the server's response closes the sheet or the dialog and shows a toast, through a single response header.
 
-== Upgrading to Shadleaf 1.2.0
+== Upgrading to Shadleaf 1.2.x
 
 Since part 1, we have used Shadleaf 1.0.2.
-In the meantime, Shadleaf 1.1.0 and 1.2.0 were released, so we start this part by updating the version in the `pom.xml`:
+In the meantime, Shadleaf 1.1.x and 1.2.x were released, so we start this part by updating the version in the `pom.xml`:
 
 [source,xml]
 .pom.xml
@@ -35,7 +35,7 @@ In the meantime, Shadleaf 1.1.0 and 1.2.0 were released, so we start this part b
 <dependency>
     <groupId>io.github.wimdeblauwe</groupId>
     <artifactId>shadleaf-spring-boot-starter</artifactId>
-    <version>1.2.0</version>
+    <version>1.2.2</version>
 </dependency>
 ----
 
@@ -76,8 +76,7 @@ The new column needs a header cell, like every other column:
 ----
 <.> A plain `<th>`, as the column is not sortable.
 
-There is nothing to show above a column of menu buttons, but the header cell still needs a name.
-A screen reader reads the name of the column with every cell in it.
+There is no need to show anything above a column of menu buttons, but the header cell still needs a name so a screen reader has something to announce.
 The `sl-sr-only` class hides the text on the screen, but keeps it for a screen reader.
 If you would rather have 'Actions' visible in the table header, leave out that class.
 
@@ -110,8 +109,8 @@ In the last cell of each row, we add a https://shadleaf.dev/current/components/d
 </tr>
 ----
 <.> Every menu needs an `id`. We build it from the id of the expense, so each row has its own.
-<.> The trigger is an icon button. As it has no text, the `aria-label` names it after the row.
-<.> The menu lines up with the end of its button. The button is in the last column, so a menu that starts at the button would stick out past the table.
+<.> The trigger is an icon button showing an ellipsis. As it has no text, the `aria-label` names it after the row.
+<.> The `align="end"` property makes the menu line up with the end of its button. Since the button is in the last column, a menu that starts at the button would otherwise stick out past the table.
 <.> Edit links to the edit page from part 3.
 <.> Delete is a button, the default for an `<sl:dropdown-menu-item>`, as it does not go to another page. It does nothing yet: at the end of this part, it opens a dialog that asks for confirmation.
 
@@ -122,7 +121,7 @@ image::2026/12/shadleaf-part-05-01-row-menu.webp[link=/images/2026/12/shadleaf-p
 
 === The id of the menu
 
-Shadleaf derives the id of the trigger from the id of the menu: `expense-<id>-actions-trigger`.
+Shadleaf derives the id of the trigger button from the id of the menu: `expense-<id>-actions-trigger`.
 We don't use it yet, but we will need it soon.
 When we save an expense in the sheet, we replace its row in the table, and with it, the menu button that opened the sheet.
 htmx puts the focus back on the element that had it before a swap by looking for an element with the same id.
@@ -211,23 +210,43 @@ The form for the sheet goes in a new template, `fragments.html`:
 ----
 <form th:fragment="sheet-form" id="expense-sheet-form" th:object="${expense}" method="post" novalidate
       th:action="@{/expenses/{id}(id=${expense.id})}"
-      hx:post="@{/expenses/{id}(id=${expense.id})}" hx-target="this" hx-swap="outerHTML"> <!--.-->
-    <sl:field-group th:replace="~{expenses/edit :: fields}"></sl:field-group> <!--.-->
+      hx:post="@{/expenses/{id}(id=${expense.id})}"
+      hx-target="this" hx-swap="outerHTML"> <!--.-->
+    <sl:field-group th:replace="~{expenses/edit :: fields}">
+    </sl:field-group> <!--.-->
 </form>
 ----
 <.> htmx posts the form, and the answer replaces the form itself.
 <.> The same fields as on the edit page, with the same validation and the same error messages.
 
-The sheet form can't go in `edit.html` next to the other form, because `edit.html` also renders the New expense page, and that page would then show both forms.
-
 === Opening the sheet
 
-The Edit item gets an `hx:get` for the same URL as its link, with the body of the sheet as its target:
+We don't need to open the sheet ourselves: Shadleaf does that as soon as htmx loads something into it.
+Shadleaf gives the content of a sheet body the id of the sheet plus `-body`, so `#expense-edit-body` points into the sheet with id `expense-edit`.
+
+The sheet itself keeps an eye on the requests htmx sends.
+Before htmx sends a request, it fires the `htmx:before:request` event, with the target of the request in its details.
+Shadleaf listens for that event on the document.
+When the target is the sheet's body, the sheet opens right away, before the answer is back:
+
+. You click Edit and htmx fires `htmx:before:request` for the `GET` request.
+. Shadleaf sees that the target is the body of `expense-edit` and opens the sheet, with the focus inside it.
+. If the answer takes longer than 200 ms, a spinner covers the body, so a quick answer doesn't flicker.
+. htmx swaps the form into the body, and the focus moves to its first field.
+
+.How clicking Edit opens the sheet
+image::2026/12/shadleaf-part-05-open-sheet-flow.svg[Sequence diagram: htmx fires htmx:before:request with #expense-edit-body as target, the Shadleaf sheet opens, htmx gets the form from the server and swaps it into the sheet body]
+
+This is done by the Alpine component that Shadleaf uses for dialogs and sheets, so it needs Alpine on the page.
+The server doesn't have to send anything to open the sheet either.
+
+All we have to do is give the Edit item an `hx:get` for the same URL as its link, and the body of the sheet as its `hx-target`:
 
 [source,html]
 .src/main/resources/templates/expenses/index.html
 ----
-<sl:dropdown-menu-item as="a" th:href="@{/expenses/{id}(id=${expense.id.asString()})}"
+<sl:dropdown-menu-item as="a"
+                       th:href="@{/expenses/{id}(id=${expense.id.asString()})}"
                        hx:get="@{/expenses/{id}(id=${expense.id.asString()})}"
                        hx-target="#expense-edit-body">
     <sl:icon name="pencil"/>Edit
@@ -235,13 +254,7 @@ The Edit item gets an `hx:get` for the same URL as its link, with the body of th
 ----
 
 We do the same for the description in the first column, which links to the same edit page.
-
-So to be clear, setting `hx-target` to the id of the side sheet plus `-body` (`#expense-edit-body` in this example) tells htmx where to put the form.
-
-When htmx sends a request with the body of a sheet as its target, Shadleaf opens the sheet right away.
-While the request is running, a spinner covers the body.
-It only shows after 200 ms, so a quick answer doesn't flicker.
-When the form arrives, the focus moves to its first field.
+Without JavaScript, the `th:href` still takes the user to the edit page from part 3.
 
 .Editing an expense through the side sheet
 image::2026/12/shadleaf-part-05-02-edit-sheet.webp[link=/images/2026/12/shadleaf-part-05-02-edit-sheet.webp]
@@ -446,6 +459,8 @@ HX-Trigger: {"sl-dialog-close":null,"sl-toast":{"title":"Expense updated","descr
 
 htmx dispatches each of them as an event on the element that sent the request, the form in the sheet.
 The sheet listens for `sl-dialog-close` and closes.
+Opening the sheet needed no event, because the target of the request was enough.
+Closing does need one, because the answer does not go into the sheet.
 The toaster listens for `sl-toast` and shows the toast.
 
 It is the same toast as in part 3, but it arrives in another way.
@@ -510,6 +525,11 @@ The Delete item fetches the dialog with `hx:get`:
 </sl:dropdown-menu-item>
 ----
 <.> Asks the server for the dialog of this expense, and puts the answer inside the empty `modal-root` element of the layout.
+
+This works differently from the sheet.
+The sheet was already on the page, so a request into its body was enough to open it.
+The dialog is not on the page yet, and `#modal-root` is not the body of a dialog, so nothing opens while the request runs.
+Instead, the server renders the dialog with the `open` attribute, and Shadleaf opens it as soon as htmx puts it on the page.
 
 The controller renders the dialog for the expense:
 
