@@ -1,7 +1,7 @@
 ---
 title: "Building an application with Shadleaf - part 6"
 date: 2026-12-21
-draft: true
+draft: false
 tags: ["thymeleaf", "spring-boot", "htmx", "spring-security"]
 keywords: []
 description: "Part 6 of the Shadleaf component library tutorial showing how to add users and roles with Spring Security: a login page, the user menu, navigation by role and an owner for each expense"
@@ -53,8 +53,11 @@ For the tests, we also add the test starter:
 ----
 
 The application is secured as soon as we add the security starter.
-However, there is only a single user with a random generated password.
-Moreover, the login page does not look like it belongs with our application at all.
+
+There are however two drawbacks on the default setup:
+
+. There is only a single user with a random generated password.
+. The login page does not look like it belongs with our application at all.
 
 == The security configuration
 
@@ -69,7 +72,9 @@ class SecurityConfiguration {
     @Bean
     SecurityFilterChain securityFilterChain(HttpSecurity http) {
         http.authorizeHttpRequests(auth -> auth
-                        .requestMatchers("/shadleaf/**", "/webjars/**", "/assets/**").permitAll() //<.>
+                        .requestMatchers("/shadleaf/**",
+                                         "/webjars/**",
+                                         "/assets/**").permitAll() //<.>
                         .anyRequest().authenticated()) //<.>
                 .formLogin(login -> login.loginPage("/login").permitAll()) //<.>
                 .logout(logout -> logout.permitAll()); //<.>
@@ -125,7 +130,7 @@ Spring Security handles the `POST` of the form itself.
 === The assets as a fragment
 
 The login page does not use the layout with the sidebar, but it does need the same CSS and JavaScript.
-So we turn the assets in the `<head>` of the layout into a fragment of their own:
+So we turn the assets in the `<head>` of the layout into a fragment called `assets`:
 
 [source,html]
 .src/main/resources/templates/layout/main.html
@@ -209,13 +214,13 @@ The login page shows the form in a https://shadleaf.dev/current/components/card/
 </body>
 </html>
 ----
-<.> The same CSS and JavaScript as all other pages, through the new fragment.
+<.> The same CSS and JavaScript as all other pages, using the new fragment.
 <.> Because of `th:action`, Thymeleaf adds a hidden input with the CSRF token to the form. Without it, Spring Security refuses the `POST`.
-<.> After a failed attempt, Spring Security redirects to `/login?error`. `${param.error}` is only there in that case, so the https://shadleaf.dev/current/components/alert/[alert] only shows then. The same goes for `/login?logout` after signing out.
-<.> In part 3, `th:field` gave each field the name and id of its property. There is no form object here: Spring Security reads the `username` and `password` parameters itself. Without `th:field`, the `for` attribute on `<sl:field>` gives the input its id, and connects the label to it.
-<.> A hint for whoever tries out the example application, not something for a real application.
+<.> After a failed attempt, Spring Security redirects to `/login?error`. `${param.error}` returns `true` in that case, so the https://shadleaf.dev/current/components/alert/[alert] only shows then. The same goes for `/login?logout` after signing out.
+<.> Spring Security needs a `password` and a `username` property which will be used to authenticate the user.
+<.> Just a hint for trying out the example application, not something you want to add to your real application.
 
-There is no `hx-boost` on this page, as it does not use the layout.
+We are not using `hx-boost` here.
 Signing in is a normal form post, followed by a full page load of the page the user wanted to see.
 
 .The login page
@@ -252,7 +257,7 @@ Signing out in Spring Security is a `POST` to `/logout` with the CSRF token, so 
 .The user menu in the sidebar
 image::2026/12/shadleaf-part-06-03-user-menu.png[link=/images/2026/12/shadleaf-part-06-03-user-menu.png]
 
-The menu shows what Shadleaf knows about the user, through the `#slUser` expression object.
+The menu shows what Shadleaf knows about the user, through the https://shadleaf.dev/current/guides/spring-security/#the-signed-in-user[`#slUser`] expression object.
 Out of the box, Shadleaf reads that from the `Authentication` of Spring Security.
 For our in-memory users, a `UserDetails` only has a username, so that is what the menu shows.
 With OpenID Connect, for example with Keycloak, the token also has the full name, the email address and the picture of the user, and the menu shows those.
@@ -266,6 +271,8 @@ You can use `#slUser` in your own templates as well:
 ----
 <p th:if="${#slUser.signedIn}">Welcome back, [[${#slUser.current.name}]].</p>
 ----
+
+See https://shadleaf.dev/current/guides/spring-security/#the-signed-in-user[The signed-in user] for all properties of `#slUser`.
 
 == CSRF and htmx
 
@@ -408,7 +415,8 @@ The `403` works, but the employee sees Spring Boot's Whitelabel error page, whic
 .The Whitelabel error page
 image::2026/12/shadleaf-part-06-05-whitelabel-403.png[link=/images/2026/12/shadleaf-part-06-05-whitelabel-403.png]
 
-Spring Boot looks for a template named after the status code in the `error` folder.
+We can do better and style the error page.
+Spring Boot looks for a template named after the status code in the `error` folder automatically.
 So for a `403`, we add `error/403.html`, which uses our layout and the https://shadleaf.dev/current/components/empty/[empty] state that we already used for "No expenses yet":
 
 [source,html]
@@ -436,7 +444,9 @@ So for a `403`, we add `error/403.html`, which uses our layout and the https://s
                     <sl:empty-description>Ask a manager if you think you should.</sl:empty-description>
                 </sl:empty-header>
                 <sl:empty-content>
-                    <sl:button as="a" th:href="@{/}">Go to the dashboard</sl:button> <!--.-->
+                    <sl:button as="a" th:href="@{/}">
+                        Go to the dashboard
+                    </sl:button> <!--.-->
                 </sl:empty-content>
             </sl:empty>
         </sl:card-content>
@@ -459,7 +469,7 @@ We can't write a test for this page using MockMvc.
 Spring Boot renders error pages through a second request inside the servlet container, and MockMvc has no servlet container.
 So the tests below only checks the `403` status.
 
-If really wanted a `@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)` could be used to test this.
+If really wanted, a `@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)` could be used to test this.
 ====
 
 === Testing the roles
@@ -496,7 +506,7 @@ class HomeControllerTest {
 }
 ----
 
-The rule for the approvals page is in `SecurityConfiguration`, so that test imports it, like the test of the login:
+We can also test if only a user with the `MANAGER` role can access the approvals page like this:
 
 [source,java]
 .src/test/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalControllerTest.java
@@ -527,7 +537,7 @@ class ApprovalControllerTest {
 
 [TIP]
 ====
-The test is in another package than `SecurityConfiguration`, so we make that class `public`.
+The test is in another package than `SecurityConfiguration`, so we make that class `public` so we can import it into the test.
 ====
 
 == An owner for each expense
@@ -738,7 +748,7 @@ The controller test now runs as alice, so the expenses it saves are hers:
 class ExpenseControllerTest {
 ----
 
-And new tests check that an expense of bob stays out of reach:
+And new tests check that an expense of bob cannot be accessed:
 
 [source,java]
 ----
@@ -878,7 +888,7 @@ For an expense that is not a draft, it is plain text:
 .Submit in the menu of a draft
 image::2026/12/shadleaf-part-06-07-submit-menu.png[link=/images/2026/12/shadleaf-part-06-07-submit-menu.png]
 
-=== The answer to the submit
+=== Confirm the submit to the user
 
 The controller does the same as after an edit in the sheet: it answers with the updated row, and a toast:
 
