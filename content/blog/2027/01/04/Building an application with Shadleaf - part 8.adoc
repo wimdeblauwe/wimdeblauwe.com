@@ -1,0 +1,1108 @@
+---
+title: "Building an application with Shadleaf - part 8"
+date: 2027-01-04
+draft: true
+tags: ["thymeleaf", "spring-boot", "htmx"]
+keywords: []
+description: "Part 8 of the Shadleaf component library tutorial showing file uploads: attaching receipts to expenses with upload progress, storing them behind an interface, and showing, downloading and removing them"
+---
+:imagesdir: /images
+:icons: font
+:table-caption!:
+:2c: ::
+:underscore: _
+
+In https://www.wimdeblauwe.com/blog/2026/12/28/building-an-application-with-shadleaf---part-7/[part 7] of _Building an application with Shadleaf_, managers got an Approvals page to approve and reject the expenses of the team.
+But a manager has to take the amount on trust: nothing shows what the money was spent on.
+In this part, employees attach receipts to their expenses.
+
+<!--more-->
+
+An employee uploads one or more receipts to an expense that is still a draft, and follows the progress of each file.
+The receipts show as a list of attachments, which the employee can download or remove.
+Managers can download the receipts of the expenses they approve.
+Along the way, we store the files behind an interface, so they can move out of the database later.
+
+== Storing receipts
+
+Before we can upload anything, the files need a place to go.
+
+=== Where do the files go?
+
+There are roughly three options:
+
+* In the database, next to the expenses.
+* On the file system of the server.
+* In an object storage like Amazon S3.
+
+Spendleaf stores them in the database for now.
+It runs on PostgreSQL already, so there is no extra infrastructure, no directory to configure, and no volume to back up separately.
+The tests with Testcontainers work without any change.
+
+For a small team that uploads a few receipts per month, that is fine.
+Once the files add up to gigabytes, an object storage is the better place: it keeps the database small and the backups fast.
+So we put the storage of the content behind an interface, and the database is only the first implementation of it.
+
+=== The tables
+
+A receipt has two parts:
+
+* What the application shows and checks: the file name, the content type, the size and when it was uploaded.
+* The content of the file itself.
+
+They go in separate tables:
+
+[source,sql]
+.src/main/resources/db/migration/V1.4.0__receipt.sql
+----
+CREATE TABLE receipt
+(
+    id           UUID PRIMARY KEY,
+    expense_id   UUID                     NOT NULL REFERENCES expense (id), //<.>
+    file_name    VARCHAR                  NOT NULL,
+    content_type VARCHAR                  NOT NULL,
+    size         BIGINT                   NOT NULL,
+    uploaded_at  TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+CREATE INDEX receipt_expense_id_idx ON receipt (expense_id);
+
+CREATE TABLE receipt_content //<.>
+(
+    receipt_id UUID PRIMARY KEY, //<.>
+    content    BYTEA NOT NULL
+);
+----
+<.> There is no `ON DELETE CASCADE` here on purpose. Deleting an expense with receipts fails, until the code also removes the receipts. With an object storage, a cascade in the database would leave the files behind.
+<.> Listing the receipts of an expense only reads `receipt`, never the content of the files.
+<.> There is no foreign key to `receipt`. The table plays the part of an object storage that happens to live in the same database. The content is stored in a transaction of its own, before the receipt exists, just like it would be with Amazon S3. We will see why when we store a receipt.
+
+=== The receipt
+
+A receipt gets a slice of its own, next to `expense` and `project`.
+It has a lifecycle of its own: an employee adds and removes receipts, without changing the expense itself.
+And we don't want to load the receipts each time we load an expense, for the table of My expenses for example.
+Like `Expense` refers to its project, a `Receipt` refers to its expense by id:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/Receipt.java
+----
+@Entity
+public class Receipt extends AbstractEntity<ReceiptId> {
+    public static final DataSize MAX_SIZE = DataSize.ofMegabytes(10); //<.>
+    public static final int MAX_FILE_NAME_LENGTH = 255;
+    public static final List<MediaType> ALLOWED_CONTENT_TYPES = List.of(MediaType.APPLICATION_PDF,
+                                                                         MediaType.IMAGE_PNG,
+                                                                         MediaType.IMAGE_JPEG);
+
+    private ExpenseId expenseId; //<.>
+    private String fileName;
+    private MediaType contentType; //<.>
+    private DataSize size;
+    private Instant uploadedAt;
+
+    // constructors and getters
+
+    /**
+     * Whether a file of this type can be a receipt. Parameters like {@code charset} don't matter.
+     */
+    public static boolean isAllowedContentType(MediaType contentType) {
+        return ALLOWED_CONTENT_TYPES.stream().anyMatch(allowed -> allowed.equalsTypeAndSubtype(contentType));
+    }
+}
+----
+<.> The rules for a receipt live in the domain. The form that uploads the files will use them as well, to show a validation error.
+<.> `ExpenseIdAttributeConverter` stores the id as a `UUID` column, like `ProjectIdAttributeConverter` does for the project of an expense.
+<.> Spring's `MediaType` and `DataSize` are value objects that we can use as they are. `MediaTypeAttributeConverter` and `DataSizeAttributeConverter` store them as text and as a number of bytes.
+
+The repository follows the same pattern as the others: a `ReceiptRepository` interface, implemented by `JpaReceiptRepository` with Spring Data JPA.
+It only needs a few methods:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/repository/ReceiptRepository.java
+----
+public interface ReceiptRepository {
+    ReceiptId nextId();
+
+    void save(Receipt receipt);
+
+    Receipt getById(ReceiptId id);
+
+    /**
+     * Finds the receipts of the expense, the oldest first.
+     */
+    List<Receipt> findAllByExpenseId(ExpenseId expenseId);
+
+    void delete(Receipt receipt);
+
+    void deleteAll();
+}
+----
+
+=== The storage of the content
+
+The content of the files goes through a separate interface:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/storage/ReceiptStorage.java
+----
+public interface ReceiptStorage {
+
+    void store(ReceiptId id, InputStreamSource content); //<.>
+
+    Resource load(ReceiptId id); //<.>
+
+    void delete(ReceiptId id);
+}
+----
+<.> Spring's `MultipartFile` is an `InputStreamSource`, so the controller can pass an uploaded file as it is, and a test can pass a `ByteArrayResource`.
+<.> A `Resource` is what a controller returns to send a file to the browser. An implementation for S3 can return one that streams the content, instead of loading it in memory.
+
+The database implementation stores the content in `receipt_content` with a `JdbcClient`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/storage/DatabaseReceiptStorage.java
+----
+@Repository
+class DatabaseReceiptStorage implements ReceiptStorage {
+    private final JdbcClient jdbcClient;
+
+    DatabaseReceiptStorage(JdbcClient jdbcClient) {
+        this.jdbcClient = jdbcClient;
+    }
+
+    @Override
+    public void store(ReceiptId id, InputStreamSource content) {
+        // A receipt is at most 10 MB, so reading it into memory is fine
+        try (InputStream inputStream = content.getInputStream()) {
+            jdbcClient.sql("INSERT INTO receipt_content (receipt_id, content) VALUES (:id, :content)")
+                    .param("id", id.getId())
+                    .param("content", inputStream.readAllBytes())
+                    .update();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @Override
+    public Resource load(ReceiptId id) {
+        byte[] content = jdbcClient.sql("SELECT content FROM receipt_content WHERE receipt_id = :id")
+                .param("id", id.getId())
+                .query(byte[].class)
+                .optional()
+                .orElseThrow(() -> new ReceiptNotFoundException(id));
+        return new ByteArrayResource(content);
+    }
+
+    @Override
+    public void delete(ReceiptId id) {
+        jdbcClient.sql("DELETE FROM receipt_content WHERE receipt_id = :id")
+                .param("id", id.getId())
+                .update();
+    }
+}
+----
+
+Why not an `@Entity` with a `byte[]` field?
+That would work just as well for the database.
+But then the content would be part of the persistence context, and the use cases would be tempted to save it in the same transaction as the receipt.
+With `JdbcClient`, the database implementation behaves like an object storage would: each call does one thing, right away.
+
+=== When the storage is not the database
+
+Once the content lives in S3, saving a receipt touches two systems: the database and the object storage.
+There is no transaction that spans both.
+So what happens when one of them fails?
+
+The first thing to decide is what we never want to happen: a receipt in the list that can't be downloaded, because its content is missing.
+Content that no receipt refers to is much less of a problem.
+Nobody can reach it, so the only cost is some storage, until we clean it up.
+
+The order of the steps follows from that:
+
+* Adding: store the content first, save the receipt last.
+* Removing: delete the receipt first, remove the content last.
+
+There is a second thing to watch out for.
+An upload of a few MB to S3 can take seconds.
+If we do that inside a transaction, the transaction keeps a connection of the pool for all that time.
+A handful of employees that upload at the same time, and the other requests wait for a connection.
+Moving the call to an `@TransactionalEventListener` with `phase = AFTER_COMMIT` is not enough either: Spring calls those listeners before it releases the connection.
+
+So the storage is never called inside a transaction.
+Our use cases are annotated with `@UseCase`, which is a `@Transactional` stereotype, and that doesn't fit here.
+We add a second stereotype, without the transaction:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/infrastructure/stereotype/UseCaseWithoutTransaction.java
+----
+/**
+ * A use case that is not one transaction, because it calls something outside the database, like the storage of
+ * receipts. A call like that can take seconds, and should not keep a connection of the pool for that long.
+ * The use case starts its own short transactions around it, with {@code TransactionOperations}.
+ */
+@Target(ElementType.TYPE)
+@Retention(RetentionPolicy.RUNTIME)
+@Component
+public @interface UseCaseWithoutTransaction {
+}
+----
+
+[NOTE]
+====
+Couldn't we use `@UseCase(propagation = Propagation.NEVER)` instead?
+That also runs without a transaction, but the class would still look `@Transactional` at a glance, while the whole point is that it is not.
+A separate annotation makes that obvious.
+====
+
+The diagram shows how `AddReceipts` uses the database and the storage for an upload of two receipts:
+
+.Two short transactions, and the storage in between
+image::2027/01/shadleaf-part-08-add-receipts-flow.svg[Sequence diagram: AddReceipts checks in a first transaction that the expense is a draft of the employee. Outside any transaction, it stores the content of each receipt in the receipt storage, which is the database now and could be S3 later. A second transaction checks again and saves the receipts. When something fails after content was stored, the use case deletes that content again]
+
+This is the use case that adds the receipts:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/usecase/AddReceipts.java
+----
+@UseCaseWithoutTransaction
+public class AddReceipts {
+    // fields and constructor
+
+    public List<Receipt> execute(Username owner, AddReceiptsParameters parameters) {
+        ExpenseId expenseId = parameters.expenseId();
+        transaction.executeWithoutResult(status -> validateCanAddReceipts(owner, expenseId)); //<.>
+
+        Instant uploadedAt = Instant.now();
+        List<Receipt> receipts = new ArrayList<>();
+        try {
+            for (ReceiptUpload upload : parameters.uploads()) {
+                ReceiptId id = receiptRepository.nextId();
+                storage.store(id, upload.content()); //<.>
+                receipts.add(new Receipt(id, expenseId, upload.fileName(), upload.contentType(), upload.size(),
+                                         uploadedAt));
+            }
+            transaction.executeWithoutResult(status -> {
+                validateCanAddReceipts(owner, expenseId); //<.>
+                receipts.forEach(receiptRepository::save);
+            });
+        } catch (RuntimeException e) {
+            receipts.forEach(receipt -> removeContent(receipt.getId(), e)); //<.>
+            throw e;
+        }
+        return receipts;
+    }
+
+    private void validateCanAddReceipts(Username owner, ExpenseId expenseId) {
+        expenseRepository.getByIdAndOwner(expenseId, owner).validateIsDraft();
+    }
+}
+----
+<.> `transaction` is Spring's `TransactionOperations`, the interface of the `TransactionTemplate` that Spring Boot configures. A short transaction checks that the expense belongs to the employee and is still a draft, before anything is uploaded.
+<.> The content is stored outside any transaction.
+<.> A second short transaction checks again, and saves the receipts. The expense may have been submitted in another tab while the files were uploading.
+<.> When something fails after some content was stored, we remove that content again. If that fails too, `removeContent()` logs a warning, and the content stays behind without a receipt.
+
+`RemoveReceipt` does it the other way around: a short transaction deletes the receipt, and the content is removed after it.
+When removing the content fails, the use case only logs a warning: the receipt is gone, and that is what the employee asked for.
+
+What about the content that stays behind?
+For the database, it is a few rows that nobody can reach.
+With S3, a scheduled job could remove the content that has no receipt anymore.
+If listing all files in the bucket becomes too slow, a `PENDING` status on the receipt is an alternative: save the receipt before the upload, mark it as available after, and let the job look for receipts that stayed pending.
+For Spendleaf, we keep it at the order of the steps.
+
+The access rules for reading the receipts live in `Expense`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/Expense.java
+----
+/**
+ * Whether the user can see the expense and its receipts: the owner always, a manager once it is submitted.
+ */
+public boolean isVisibleTo(Username user, boolean manager) {
+    return owner.equals(user) || (manager && !isDraft());
+}
+----
+
+`GetReceipts` and `GetReceiptContent` use it, and answer as if the receipt does not exist when the user can't see it, just like `getByIdAndOwner` does for an expense.
+`GetReceiptContent` is a `@UseCaseWithoutTransaction` as well, because loading the content from S3 is a call outside the database too.
+
+=== Deleting an expense with receipts
+
+Remember that the foreign key from `receipt` to `expense` has no `ON DELETE CASCADE`?
+That pays off right away: deleting a draft with receipts now fails, until `DeleteExpense` deletes the receipts too.
+It follows the same order as `RemoveReceipt`, so it becomes a `@UseCaseWithoutTransaction` as well:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/expense/usecase/DeleteExpense.java
+----
+public Expense execute(Username owner, ExpenseId id) {
+    List<ReceiptId> receiptIds = new ArrayList<>();
+    Expense expense = transaction.execute(status -> {
+        Expense result = repository.getByIdAndOwner(id, owner);
+        result.validateIsDraft();
+        for (Receipt receipt : receiptRepository.findAllByExpenseId(id)) {
+            receiptRepository.delete(receipt);
+            receiptIds.add(receipt.getId());
+        }
+        repository.delete(result);
+        return result;
+    });
+    // Only reached when the transaction committed
+    receiptIds.forEach(this::removeContent); //<.>
+    return expense;
+}
+----
+<.> `removeContent()` calls `receiptStorage.delete()`, and only logs a warning when that fails: the expense is gone already.
+
+The `expense` slice now uses the `ReceiptRepository` and the `ReceiptStorage` of the `receipt` slice, while the `receipt` slice uses the `ExpenseRepository`.
+The slices only use each other's ids and interfaces, so that is fine.
+If it ever gets in the way, the next step is an event: `DeleteExpense` publishes that an expense was deleted, and the `receipt` slice cleans up its own receipts.
+
+=== Testing the use cases
+
+The use case tests replace the storage with an `InMemoryReceiptStorage`, and the transactions with `TransactionOperations.withoutTransaction()`.
+To test what happens when the storage fails, a test overrides a method of the in-memory storage:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/receipt/usecase/AddReceiptsTest.java
+----
+@Test
+void testAdd_storageFailsOnSecondFile() {
+    ExpenseId expenseId = saveExpense(ExpenseStatus.DRAFT);
+    InMemoryReceiptStorage storage = new InMemoryReceiptStorage() {
+        @Override
+        public void store(ReceiptId id, InputStreamSource content) {
+            if (count() == 1) {
+                throw new IllegalStateException("The storage is down");
+            }
+            super.store(id, content);
+        }
+    };
+
+    assertThatExceptionOfType(IllegalStateException.class)
+            .isThrownBy(() -> addReceipts(storage).execute(ALICE, new AddReceiptsParameters(
+                    expenseId, List.of(upload("hotel.pdf"), upload("taxi.pdf")))));
+    assertThat(storage.count()).isZero(); //<.>
+    assertThat(receiptRepository.count()).isZero();
+}
+----
+<.> The content of the first file was stored, and is removed again.
+
+In the same way, `testAdd_submittedDuringUpload()` submits the expense from inside `store()`, to check that the second transaction refuses to save the receipts.
+`JpaReceiptRepositoryTest` and `DatabaseReceiptStorageTest` run against PostgreSQL with Testcontainers, like the other repository tests.
+
+== Uploading receipts
+
+The obvious place for the receipts is the expense form itself: a file field below the notes.
+But think about what happens with a validation error.
+The employee picks three receipts, forgets the amount, and submits.
+The server renders the form again with the error, and the three receipts are gone: browsers never keep the files of a file input across a page load.
+The employee has to find them again.
+
+So the receipts get a card of their own on the edit page, below the expense form.
+Each upload is a request of its own, and a validation error in the expense never loses a file.
+The create page doesn't show the card: an expense needs to exist before it can have receipts.
+
+=== The Receipts card
+
+The card lives in `receipts/fragments.html`, and the edit page includes it:
+
+[source,html]
+.src/main/resources/templates/expenses/edit.html
+----
+<div th:if="${editMode.name() == 'UPDATE'}" class="mt-6 max-w-2xl">
+    <sl:card th:replace="~{receipts/fragments :: card}"></sl:card>
+</div>
+----
+
+Since part 5, an employee mostly edits an expense in the sheet on My expenses, and that sheet only gets the form swapped in.
+So the sheet gets a fragment of its own, with the form and the card below it:
+
+[source,html]
+.src/main/resources/templates/expenses/fragments.html
+----
+<th:block th:fragment="sheet-content">
+    <form th:replace="~{expenses/fragments :: sheet-form}"></form>
+    <div class="mt-6">
+        <sl:card th:replace="~{receipts/fragments :: card}"></sl:card>
+    </div>
+</th:block>
+----
+
+`ExpenseController` returns `expenses/fragments :: sheet-content` when the sheet asks for its body.
+A validation error in the expense still only swaps `sheet-form`, so the receipts below it stay where they are.
+The card is a sibling of the expense form, not inside it: HTML doesn't allow a form inside another form.
+
+.The Receipts card below the expense form in the sheet
+image::2027/01/shadleaf-part-08-01-receipts-card.webp[link=/images/2027/01/shadleaf-part-08-01-receipts-card.webp]
+
+The upload form in the card uses `<sl:file-upload>`:
+
+[source,html]
+.src/main/resources/templates/receipts/fragments.html
+----
+<form id="receipts-upload" th:object="${upload}" method="post" enctype="multipart/form-data" novalidate //<.>
+      th:action="@{/expenses/{id}/receipts(id=${expenseId.asString()})}"
+      hx:post="@{/expenses/{id}/receipts(id=${expenseId.asString()})}"
+      hx-target="#receipts" hx-swap="outerHTML" //<.>
+      class="grid gap-4">
+    <sl:field th:field="*{files}"> //<.>
+        <sl:field-label>Add receipts</sl:field-label>
+        <sl:file-upload multiple accept="application/pdf,image/png,image/jpeg" max-size="10MB"> //<.>
+            <sl:slot name="description">PDF, PNG or JPG, up to 10 MB each</sl:slot>
+        </sl:file-upload>
+        <sl:field-error/>
+    </sl:field>
+    <div class="flex justify-end">
+        <sl:button type="submit" id="upload-receipts">Upload</sl:button>
+    </div>
+</form>
+----
+<.> A form with files needs `enctype="multipart/form-data"`, also when htmx sends it.
+<.> `hx:post` comes from htmx-spring-boot: it resolves the URL like `th:action` does, and adds the CSRF token as a header. The answer replaces the whole card, with the new list of receipts.
+<.> As with the other fields of the series, `<sl:field>` connects the label, the input and the errors.
+<.> The component lists the files that the employee picks or drops. A file of another type, or larger than 10 MB, shows up with an error, and is never sent.
+
+.Two receipts picked, ready to upload
+image::2027/01/shadleaf-part-08-02-files-picked.webp[link=/images/2027/01/shadleaf-part-08-02-files-picked.webp]
+
+`accept` and `max-size` only save the employee a round trip: anybody can send any file to the server.
+The server checks the files itself.
+
+=== The size limits
+
+Spring Boot accepts files of at most 1 MB, and requests of at most 10 MB, by default.
+That is too little for a photo of a receipt, so we raise the limits:
+
+[source,properties]
+.src/main/resources/application.properties
+----
+# A receipt is at most 10 MB (Receipt.MAX_SIZE), one upload of several receipts at most 50 MB
+spring.servlet.multipart.max-file-size=10MB
+spring.servlet.multipart.max-request-size=50MB
+----
+
+A file above the limit never reaches the controller: Spring refuses the request while it reads it.
+In practice, the browser stops most of them already, because of `max-size` on the component:
+
+.A file larger than 10 MB is never sent
+image::2027/01/shadleaf-part-08-03-file-too-large.webp[link=/images/2027/01/shadleaf-part-08-03-file-too-large.webp]
+
+=== Validating the files
+
+The form binds to a `List<MultipartFile>`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/web/UploadReceiptsFormData.java
+----
+public class UploadReceiptsFormData {
+    @NotEmptyFiles
+    @ReceiptContentTypes
+    private List<MultipartFile> files = new ArrayList<>();
+
+    public AddReceiptsParameters toParameters(ExpenseId expenseId) {
+        return new AddReceiptsParameters(expenseId, files.stream()
+                .filter(file -> !file.isEmpty())
+                .map(UploadReceiptsFormData::toUpload)
+                .toList());
+    }
+
+    // toUpload() and the getter and setter
+}
+----
+
+Why not `@NotEmpty`?
+When the employee submits without picking a file, the browser still sends one part, with an empty file name and no content.
+So the list is never empty, and `@NotEmptyFiles` checks that at least one of the files has content:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/web/NotEmptyFilesValidator.java
+----
+class NotEmptyFilesValidator implements ConstraintValidator<NotEmptyFiles, List<MultipartFile>> {
+    @Override
+    public boolean isValid(@Nullable List<MultipartFile> files, ConstraintValidatorContext context) {
+        return files != null && files.stream().anyMatch(file -> !file.isEmpty());
+    }
+}
+----
+
+`@ReceiptContentTypes` checks each file against `Receipt.ALLOWED_CONTENT_TYPES`.
+The messages are in `messages.properties`, like the other validation messages of the series:
+
+[source,properties]
+.src/main/resources/i18n/messages.properties
+----
+NotEmptyFiles.upload.files=Choose at least one file.
+ReceiptContentTypes.upload.files=A receipt can only be a PDF, PNG or JPG file.
+----
+
+[NOTE]
+====
+The browser derives the content type from the file name.
+A file called `receipt.pdf` passes the check, whatever is inside.
+That's why Spendleaf always sends a receipt back as a download, and never shows it inside the application.
+To be sure about the content, check the first bytes of the file, or use a library like Apache Tika.
+====
+
+=== The controller
+
+The receipts get a controller of their own, in the `receipt` slice:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/web/ReceiptController.java
+----
+@PostMapping("/expenses/{expenseId}/receipts")
+public String doAddReceipts(@PathVariable UUID expenseId,
+                            @Valid @ModelAttribute("upload") UploadReceiptsFormData formData,
+                            BindingResult bindingResult,
+                            Principal principal,
+                            HtmxRequest htmxRequest,
+                            HtmxResponse htmxResponse,
+                            Model model,
+                            RedirectAttributes redirectAttributes) {
+    Username owner = Username.of(principal);
+    ExpenseId id = new ExpenseId(expenseId);
+    if (bindingResult.hasErrors()) {
+        return card(model, owner, id); //<.>
+    }
+
+    List<Receipt> receipts = addReceipts.execute(owner, formData.toParameters(id));
+    Toast toast = Toast.success(receipts.size() == 1 ? "Receipt added" : receipts.size() + " receipts added")
+            .withDescription(receipts.stream().map(Receipt::getFileName).collect(Collectors.joining(", ")));
+    if (!htmxRequest.isHtmxRequest()) {
+        // Without JavaScript, the browser posts the form itself: back to the edit page
+        redirectAttributes.addFlashAttribute("toasts", List.of(toast)); //<.>
+        return "redirect:/expenses/" + expenseId;
+    }
+    htmxResponse.addTrigger("sl-toast", toast);
+    // An empty form for the next upload
+    model.addAttribute("upload", new UploadReceiptsFormData());
+    return card(model, owner, id);
+}
+
+private String card(Model model, Username owner, ExpenseId expenseId) {
+    model.addAttribute("expenseId", expenseId);
+    model.addAttribute("receipts", getReceipts.execute(owner, false, expenseId));
+    return "receipts/fragments :: card";
+}
+----
+<.> With validation errors, the card is rendered again with the errors next to the field.
+<.> The upload also works without JavaScript, as a normal form post. It then redirects to the edit page, with the toast as a flash attribute, like in part 3.
+
+The edit page needs the same model attributes to show the card, so `ExpenseController` adds `expenseId`, `receipts` and an empty `UploadReceiptsFormData` when it renders `expenses/edit`.
+That is also why `UploadReceiptsFormData` is public, unlike the other classes of the `web` packages.
+
+=== Upload progress
+
+A photo of a receipt from a phone is easily a few MB, and on a slow connection, the upload takes a while.
+`<sl:file-upload>` shows the progress of each file, without any extra code on our side.
+It is enough that htmx sends the form, which our `hx:post` does.
+
+While the request is underway, each file goes through a few states:
+
+. *Uploading*, with the percentage of the bytes that are sent, like `Uploading · 64%`.
+. *Processing*, once the whole request is sent, and the server is still working on it.
+. The outcome. On success, htmx swaps in the answer of the server. For Spendleaf, that is the whole card with the new receipts, and a toast. On failure, the files show `Upload failed`, and stay in the list, so the employee can try again.
+
+The progress is for the request as a whole, split over the files in the order of the list.
+That's why the first receipt can be at 100%, while the second one only just started:
+
+.The first receipt is sent, the second one is on its way
+image::2027/01/shadleaf-part-08-04-upload-progress.webp[link=/images/2027/01/shadleaf-part-08-04-upload-progress.webp]
+
+During the upload, the component disables its input and hides the remove buttons of the files.
+Browse files becomes Cancel upload, which aborts the request, and puts the files back in the input.
+
+[NOTE]
+====
+htmx 4 sends its requests with `fetch()`, and `fetch()` has no way to report the progress of an upload.
+So for a request with files, `<sl:file-upload>` hands htmx an implementation of its own, on top of `XMLHttpRequest`, which does.
+With htmx 2, which still uses `XMLHttpRequest`, the progress works as it is.
+====
+
+=== Large uploads
+
+htmx 4 aborts a request after 60 seconds by default.
+For a few receipts on a decent connection that is plenty, but 50 MB over a slow mobile connection takes longer.
+The upload then fails halfway, with `Upload failed` on each file.
+
+So the upload form gets a longer timeout with `hx-config`:
+
+[source,html]
+.src/main/resources/templates/receipts/fragments.html
+----
+<form id="receipts-upload" th:object="${upload}" method="post" enctype="multipart/form-data" novalidate
+      th:action="@{/expenses/{id}/receipts(id=${expenseId.asString()})}"
+      hx:post="@{/expenses/{id}/receipts(id=${expenseId.asString()})}"
+      hx-target="#receipts" hx-swap="outerHTML"
+      hx-config='{"timeout": 300000}' //<.>
+      class="grid gap-4">
+----
+<.> Five minutes, in milliseconds. It only applies to this form: the other requests of Spendleaf keep the default. To change it for every request, set `defaultTimeout` in `htmx.config` instead.
+
+What about a request that is larger than `max-request-size`?
+`max-size` only checks each file on its own, and Shadleaf has no limit for all files together.
+Six receipts of 9 MB each pass the check, and add up to 54 MB.
+
+Spring refuses such a request before it reaches the controller.
+Tomcat answers with `413 Content Too Large`, and closes the connection without reading the rest of the upload.
+The files show `Upload failed`, and the sheet shows its generic error:
+
+.Six receipts of 9 MB are more than 50 MB together
+image::2027/01/shadleaf-part-08-05-request-too-large.webp[link=/images/2027/01/shadleaf-part-08-05-request-too-large.webp]
+
+We could turn that into a precise message, but that is a trade-off.
+The request fails before our controller gets to read it, so an `@ExceptionHandler` in the controller does not see it.
+And for the browser to get any answer at all, Tomcat has to read the whole upload first, by raising `server.tomcat.max-swallow-size` (2 MB by default).
+That means accepting and throwing away every byte of a request that we already know is too large, which is exactly what the limit is there to prevent.
+
+For Spendleaf, a hint is enough.
+The sheet shows its generic error when a request from inside it fails, and the `error` slot of `<sl:sheet-body>` replaces that text for this sheet:
+
+[source,html]
+.src/main/resources/templates/expenses/index.html
+----
+<sl:sheet id="expense-edit" class="sm:max-w-xl">
+    <sl:sheet-header>
+        <sl:sheet-title>Edit expense</sl:sheet-title>
+    </sl:sheet-header>
+    <sl:sheet-body>
+        <sl:slot name="error">Something went wrong. Please try again. An upload of receipts can be at most 50 MB in total.</sl:slot>
+    </sl:sheet-body>
+    <sl:sheet-footer show-close-button>
+        <sl:button type="submit" form="expense-sheet-form">Save expense</sl:button>
+    </sl:sheet-footer>
+</sl:sheet>
+----
+
+The text is shown for any failed request in the sheet, so it still starts with the generic part.
+An employee who sees `Upload failed` after picking a lot of files now knows what to do: upload them in two batches.
+
+== Showing receipts
+
+Above the upload form, the card lists the receipts with the attachment components of Shadleaf:
+
+[source,html]
+.src/main/resources/templates/receipts/fragments.html
+----
+<sl:attachment-group th:unless="${receipts.isEmpty()}" id="receipts-list" label="Receipts">
+    <sl:attachment th:each="receipt : ${receipts}" th:id="|receipt-${receipt.id.asString()}|">
+        <sl:attachment-media>
+            <sl:icon th:name="${receipt.contentType.type == 'image'} ? 'image' : 'file-text'"/> //<.>
+        </sl:attachment-media>
+        <sl:attachment-content>
+            <sl:attachment-title th:text="${receipt.fileName}">hotel-ghent.pdf</sl:attachment-title>
+            <sl:attachment-description
+                    th:text="|${#strings.toUpperCase(receipt.contentType.subtype)} · ${@fileSizes.format(receipt.size)}|"> //<.>
+                PDF · 2.4 MB
+            </sl:attachment-description>
+        </sl:attachment-content>
+        <sl:attachment-actions>
+            <sl:tooltip mode="label"> //<.>
+                <sl:attachment-action as="a" download hx-boost="false" //<.>
+                                      th:id="|receipt-${receipt.id.asString()}-download|"
+                                      th:href="@{/receipts/{id}(id=${receipt.id.asString()})}"
+                                      th:aria-label="|Download ${receipt.fileName}|">
+                    <sl:icon name="download"/>
+                </sl:attachment-action>
+                <sl:tooltip-content>Download</sl:tooltip-content>
+            </sl:tooltip>
+            <sl:tooltip mode="label">
+                <sl:attachment-action th:id="|receipt-${receipt.id.asString()}-remove|"
+                                      hx:delete="@{/receipts/{id}(id=${receipt.id.asString()})}"
+                                      hx-target="#receipts" hx-swap="outerHTML"
+                                      th:aria-label="|Remove ${receipt.fileName}|">
+                    <sl:icon name="x"/>
+                </sl:attachment-action>
+                <sl:tooltip-content>Remove</sl:tooltip-content>
+            </sl:tooltip>
+        </sl:attachment-actions>
+    </sl:attachment>
+</sl:attachment-group>
+----
+<.> A photo of a receipt gets an image icon, a PDF a document.
+<.> Shadleaf leaves the description to us. `fileSizes` is a small bean of our own, that turns a `DataSize` into `120 KB` or `2.4 MB`.
+<.> The action buttons only show an icon. Their `aria-label` names the file for a screen reader, and a tooltip shows the action on hover. `mode="label"` hides the tooltip from screen readers, because it repeats what the `aria-label` already says.
+<.> The body of the page has `hx-boost`, which would turn the download link into an htmx request. `hx-boost="false"` keeps it a normal download.
+
+.The uploaded receipts, with an action to download or remove each one
+image::2027/01/shadleaf-part-08-06-receipts-uploaded.webp[link=/images/2027/01/shadleaf-part-08-06-receipts-uploaded.webp]
+
+=== Downloading a receipt
+
+The download answers with the content from the `ReceiptStorage`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/web/ReceiptController.java
+----
+@GetMapping("/receipts/{id}")
+public ResponseEntity<Resource> downloadReceipt(@PathVariable UUID id,
+                                                Principal principal,
+                                                HttpServletRequest request) {
+    ReceiptContent content = getReceiptContent.execute(Username.of(principal), request.isUserInRole("MANAGER"), //<.>
+                                                       new ReceiptId(id));
+    Receipt receipt = content.receipt();
+    return ResponseEntity.ok()
+            .contentType(receipt.getContentType())
+            // Always a download, never shown inside Spendleaf: the browser chose the content type, not us
+            .headers(headers -> headers.setContentDisposition(
+                    ContentDisposition.attachment()
+                            .filename(receipt.getFileName(), StandardCharsets.UTF_8) //<.>
+                            .build()))
+            .body(content.content());
+}
+----
+<.> A manager can download the receipts of a submitted expense of somebody else. The use case gets the role as a `boolean`, and decides with `Expense.isVisibleTo()`.
+<.> With a charset, `ContentDisposition` also encodes a file name like `café-brussel.pdf` correctly.
+
+Spring Security already sends `X-Content-Type-Options: nosniff`, so the browser doesn't guess a different type from the content either.
+
+=== Removing a receipt
+
+The remove button sends `hx:delete` to the same URL.
+The controller calls `RemoveReceipt`, sends a toast, and renders the card again without the receipt:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/web/ReceiptController.java
+----
+@DeleteMapping("/receipts/{id}")
+public String doRemoveReceipt(@PathVariable UUID id,
+                              Principal principal,
+                              HtmxResponse htmxResponse,
+                              Model model) {
+    Username owner = Username.of(principal);
+    Receipt receipt = removeReceipt.execute(owner, new ReceiptId(id));
+    htmxResponse.addTrigger("sl-toast", Toast.success("Receipt removed").withDescription(receipt.getFileName()));
+    model.addAttribute("upload", new UploadReceiptsFormData());
+    return card(model, owner, receipt.getExpenseId());
+}
+----
+
+`RemoveReceipt` only removes a receipt of the employee's own draft.
+The card only shows on the edit page of a draft, but as always, the server checks it anyway.
+
+== Receipts for managers
+
+The receipts are there for the manager, who checks them before approving an expense.
+On the Approvals page, a row gets a paperclip with the number of receipts.
+Clicking it opens a dialog with the receipts, to download them.
+
+=== The paperclip
+
+The table needs the number of receipts of each expense on the page.
+A count per expense would be a query per row, so the receipt repository counts them for all expenses of the page in one query:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/repository/SpringDataJpaReceiptRepository.java
+----
+// One row per expense: the id of the expense and its number of receipts
+@Query("select r.expenseId, count(r) from Receipt r where r.expenseId in :expenseIds group by r.expenseId")
+List<Object[]> countByExpenseIds(Collection<ExpenseId> expenseIds);
+----
+
+`JpaReceiptRepository` turns the rows into a `Map<ExpenseId, Integer>`, and the `CountReceipts` use case gives that map to the controller.
+An expense without receipts is not in the map.
+
+`ApprovalController` already renders the table from two places: the whole page, and the results after an approval or a rejection.
+Both now go through one method, so the counts always come with the page:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/approval/web/ApprovalController.java
+----
+private void addPage(Model model, Page<Expense> page) {
+    model.addAttribute("page", page);
+    model.addAttribute("receiptCounts", countReceipts.execute(page.map(Expense::getId).getContent()));
+}
+----
+
+The row shows the paperclip in a column of its own, after the amount:
+
+[source,html]
+.src/main/resources/templates/approvals/index.html
+----
+<td th:with="receiptCount=${receiptCounts.getOrDefault(expense.id, 0)}">
+    <sl:tooltip th:if="${receiptCount > 0}"> //<.>
+        <sl:button type="button" variant="ghost" size="sm" //<.>
+                   th:id="|approval-${expense.id.asString()}-receipts|"
+                   hx:get="@{/expenses/{id}/receipts(id=${expense.id.asString()})}"
+                   hx-target="#expense-receipts-body" //<.>
+                   th:aria-label="|Receipts of ${expense.description}|"> //<.>
+            <sl:icon name="paperclip"/><span th:text="${receiptCount}">2</span>
+        </sl:button>
+        <sl:tooltip-content
+                th:text="${receiptCount == 1} ? '1 receipt' : |${receiptCount} receipts|">
+            2 receipts
+        </sl:tooltip-content>
+    </sl:tooltip>
+</td>
+----
+<.> An expense without receipts has an empty cell. A paperclip with a `0` would only add noise to the table.
+<.> The table is inside the form of the Approve and Reject buttons. `type="button"` keeps a click from submitting that form.
+<.> The body of the dialog. Like the Reject dialog of the previous part, a request that targets the body opens the dialog at once, with a spinner until the receipts are there.
+<.> A `2` alone means nothing to a screen reader, so the button gets a name of its own. This time, the tooltip has no `mode="label"`: it adds the number of receipts as a description, instead of repeating the name.
+
+.An expense with two receipts gets a paperclip, the others an empty cell
+image::2027/01/shadleaf-part-08-07-approvals-paperclip.webp[link=/images/2027/01/shadleaf-part-08-07-approvals-paperclip.webp]
+
+=== The dialog
+
+The dialog sits next to the Reject dialog on the page:
+
+[source,html]
+.src/main/resources/templates/approvals/index.html
+----
+<sl:dialog id="expense-receipts">
+    <sl:dialog-header>
+        <sl:dialog-title>Receipts</sl:dialog-title>
+        <sl:dialog-description>Download a receipt to check the expense.</sl:dialog-description>
+    </sl:dialog-header>
+    <sl:dialog-body/>
+    <sl:dialog-footer>
+        <sl:button variant="outline" commandfor="expense-receipts" command="close">Close</sl:button>
+    </sl:dialog-footer>
+</sl:dialog>
+----
+
+The paperclip loads its body from `GET /expenses/{expenseId}/receipts`, in `ReceiptController`:
+
+[source,java]
+.src/main/java/com/wimdeblauwe/examples/spendleaf/receipt/web/ReceiptController.java
+----
+@GetMapping("/expenses/{expenseId}/receipts")
+public String receipts(@PathVariable UUID expenseId,
+                       Principal principal,
+                       HttpServletRequest request,
+                       Model model) {
+    model.addAttribute("receipts", getReceipts.execute(Username.of(principal), request.isUserInRole("MANAGER"), //<.>
+                                                       new ExpenseId(expenseId)));
+    return "receipts/fragments :: dialog-content";
+}
+----
+<.> The same check as for the download: a manager sees the receipts of a submitted expense, another employee gets a 404.
+
+The dialog shows the same receipts as the Receipts card, but without the Remove action.
+It can't use the same attachment group, though.
+`<sl:attachment-group>` has two layouts: `row`, the default, scrolls sideways, and `grid` is for a gallery of photos.
+In the card, the row is fine, but a dialog is too narrow for it: the second receipt is cut off, and the manager has to scroll to find the rest.
+In the dialog, the receipts go one under the other, each one as wide as the dialog.
+
+So one receipt becomes a fragment of its own, which both places use:
+
+[source,html]
+.src/main/resources/templates/receipts/fragments.html
+----
+<th:block th:fragment="dialog-content">
+    <p th:if="${receipts.isEmpty()}" id="receipts-none">This expense has no receipts.</p>
+    <div th:unless="${receipts.isEmpty()}" id="receipts-list" class="grid gap-3"> //<.>
+        <th:block th:each="receipt : ${receipts}"> //<.>
+            <sl:attachment th:replace="~{:: item(receipt=${receipt}, removable=false, fullWidth=true)}"></sl:attachment>
+        </th:block>
+    </div>
+</th:block>
+
+<sl:attachment-group th:fragment="list(receipts)" id="receipts-list" label="Receipts">
+    <th:block th:each="receipt : ${receipts}">
+        <sl:attachment th:replace="~{:: item(receipt=${receipt}, removable=true, fullWidth=false)}"></sl:attachment>
+    </th:block>
+</sl:attachment-group>
+
+<sl:attachment th:fragment="item(receipt, removable, fullWidth)" th:id="|receipt-${receipt.id.asString()}|"
+               th:full-width="${fullWidth}"> //<.>
+    ...
+    <sl:attachment-actions>
+        <sl:tooltip mode="label">
+            <sl:attachment-action as="a" download hx-boost="false" ...>
+                <sl:icon name="download"/>
+            </sl:attachment-action>
+            <sl:tooltip-content>Download</sl:tooltip-content>
+        </sl:tooltip>
+        <sl:tooltip mode="label" th:if="${removable}"> //<.>
+            ...
+        </sl:tooltip>
+    </sl:attachment-actions>
+</sl:attachment>
+----
+<.> No attachment group in the dialog: a plain grid stacks the receipts.
+<.> `th:each` goes on a `th:block` around the `th:replace`. Thymeleaf runs `th:replace` before `th:each`, so on the same element, the fragment would replace the loop.
+<.> A boolean prop of Shadleaf also takes an expression. `full-width` makes the receipt fill the width of the dialog.
+<.> Hiding the action is only for the looks. A manager who sends the `DELETE` anyway still gets a 404 from `RemoveReceipt`, because the expense is not theirs.
+
+The Receipts card now uses `list` instead of the attachment group we wrote earlier, in a `th:block` with `th:unless="${receipts.isEmpty()}"` around it, for the same reason as the `th:each`.
+The sources on GitHub only have this final version.
+
+The paperclip only shows when there are receipts, so the empty message of the dialog is a safety net more than anything.
+A fragment that can't break is cheap.
+
+.The receipts of an expense, one under the other in the dialog
+image::2027/01/shadleaf-part-08-08-receipts-dialog.webp[link=/images/2027/01/shadleaf-part-08-08-receipts-dialog.webp]
+
+== Testing
+
+The use cases already have their tests.
+`ReceiptControllerTest` checks the web side: the upload, the validation, the download, and who can see what.
+
+=== Uploading in a test
+
+MockMvc sends a multipart request with `multipart()`, and a `MockMultipartFile` for each file:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/receipt/web/ReceiptControllerTest.java
+----
+@Test
+void testAddReceipts() throws Exception {
+    ExpenseId id = saveExpense(ExpenseStatus.DRAFT);
+
+    String html = mockMvc.perform(multipart("/expenses/{id}/receipts", id.asString())
+                                          .file(pdf("hotel-ghent.pdf")) //<.>
+                                          .file(new MockMultipartFile("files", "taxi.png", "image/png",
+                                                                      content("taxi.png")))
+                                          .with(csrf())
+                                          .header("HX-Request", "true"))
+            .andExpect(status().isOk())
+            .andExpect(view().name("receipts/fragments :: card"))
+            .andExpect(header().string("HX-Trigger", containsString("2 receipts added")))
+            .andReturn().getResponse().getContentAsString();
+
+    assertThat(receiptRepository.findAllByExpenseId(id))
+            .extracting(Receipt::getFileName)
+            .containsExactly("hotel-ghent.pdf", "taxi.png");
+    assertThat(html).contains("hotel-ghent.pdf", "taxi.png");
+}
+----
+<.> Both files use the name of the form field, `files`, so they bind to the same `List<MultipartFile>`.
+
+The test for "no file chosen" needs a detail of how browsers send a form.
+A file input without a file is not left out of the request: the browser sends a part with an empty file name and no content.
+The test does the same, so it checks what `@NotEmptyFiles` really gets:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/receipt/web/ReceiptControllerTest.java
+----
+@Test
+void testAddReceipts_noFile() throws Exception {
+    ExpenseId id = saveExpense(ExpenseStatus.DRAFT);
+
+    // A form without a chosen file sends one empty part
+    mockMvc.perform(multipart("/expenses/{id}/receipts", id.asString())
+                            .file(new MockMultipartFile("files", "", "application/octet-stream", new byte[0]))
+                            .with(csrf())
+                            .header("HX-Request", "true"))
+            .andExpect(status().isOk())
+            .andExpect(view().name("receipts/fragments :: card"))
+            .andExpect(model().attributeHasFieldErrorCode("upload", "files", "NotEmptyFiles"))
+            .andExpect(content().string(containsString("Choose at least one file.")));
+    assertThat(receiptRepository.count()).isZero();
+}
+----
+
+A test without any part would pass as well, but it would not test what the form sends.
+
+The size limits are not in these tests.
+MockMvc builds the multipart request itself, without Tomcat, so `max-file-size` and `max-request-size` never apply.
+That is why we tried the large uploads in the browser instead.
+
+=== Downloading in a test
+
+The download test checks the headers, as they decide what the browser does with the answer:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/receipt/web/ReceiptControllerTest.java
+----
+@Test
+void testDownloadReceipt() throws Exception {
+    ExpenseId id = saveExpense(ExpenseStatus.DRAFT);
+    Receipt receipt = saveReceipt(id, "hotel-ghent.pdf");
+
+    mockMvc.perform(get("/receipts/{id}", receipt.getId().asString()))
+            .andExpect(status().isOk())
+            .andExpect(header().string("Content-Type", "application/pdf"))
+            .andExpect(header().string("Content-Disposition", containsString("attachment")))
+            .andExpect(header().string("Content-Disposition", containsString("hotel-ghent.pdf")))
+            .andExpect(content().bytes(content("hotel-ghent.pdf")));
+}
+----
+
+`saveReceipt()` puts the receipt in the in-memory repository and its content in the in-memory storage, so the test can compare the bytes.
+
+=== Who can see the receipts
+
+The class runs as alice, the owner of the expenses that `ExpenseMother` builds.
+Two tests switch to another user with `@WithMockUser` on the method:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/receipt/web/ReceiptControllerTest.java
+----
+@Test
+@WithMockUser(username = "carol", roles = {"EMPLOYEE", "MANAGER"})
+void testDownloadReceipt_managerOfSubmittedExpense() throws Exception {
+    ExpenseId id = saveExpense(ExpenseStatus.SUBMITTED);
+    Receipt receipt = saveReceipt(id, "hotel-ghent.pdf");
+
+    mockMvc.perform(get("/receipts/{id}", receipt.getId().asString()))
+            .andExpect(status().isOk());
+}
+
+@Test
+@WithMockUser(username = "bob")
+void testDownloadReceipt_otherEmployee() throws Exception {
+    ExpenseId id = saveExpense(ExpenseStatus.SUBMITTED);
+    Receipt receipt = saveReceipt(id, "hotel-ghent.pdf");
+
+    mockMvc.perform(get("/receipts/{id}", receipt.getId().asString()))
+            .andExpect(status().isNotFound()); //<.>
+}
+----
+<.> Not a 403: for bob, the expense of alice does not exist.
+
+The dialog of the Approvals page gets the same pair of tests, one for an expense without receipts, and one more check: a manager gets the Download action, but not the Remove action:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/receipt/web/ReceiptControllerTest.java
+----
+mockMvc.perform(get("/expenses/{id}/receipts", id.asString())
+                        .header("HX-Request", "true"))
+        .andExpect(status().isOk())
+        .andExpect(view().name("receipts/fragments :: dialog-content"))
+        .andExpect(content().string(containsString("receipt-" + receipt.getId().asString() + "-download")))
+        // A manager can download a receipt, but not remove it
+        .andExpect(content().string(not(containsString("receipt-" + receipt.getId().asString() + "-remove"))))
+        // One under the other: the dialog is too narrow for a row
+        .andExpect(content().string(containsString("data-width=\"full\"")));
+----
+
+`ApprovalControllerTest` checks the paperclip with HtmlUnit: the count, the `aria-label`, the URL of the dialog body, and no paperclip for an expense without receipts.
+
+=== The bean for the templates
+
+The templates call `@fileSizes.format(...)`.
+`@WebMvcTest` only creates the web beans, like the controllers, and `FileSizes` is a plain `@Component`.
+Without it, rendering the card fails, because Thymeleaf can't find a bean named `fileSizes`.
+So every test class that renders the card imports it:
+
+[source,java]
+.src/test/java/com/wimdeblauwe/examples/spendleaf/receipt/web/ReceiptControllerTest.java
+----
+@WebMvcTest(ReceiptController.class)
+@Import(FileSizes.class)
+@WithMockUser(username = "alice") // the default owner of ExpenseMother
+class ReceiptControllerTest {
+----
+
+`ExpenseControllerTest` has the same `@Import`, because the edit page shows the Receipts card too.
+
+== Conclusion
+
+In this part, employees attached receipts to their expenses.
+`<sl:file-upload>` checks the type and the size of each file in the browser, and shows the progress of the upload with htmx 4, without any code of our own.
+The attachment components list the receipts, with an action to download or remove each one, and on the Approvals page, a paperclip opens them in a dialog for the manager.
+
+On the server, the content of a receipt goes through a `ReceiptStorage`, which is the database for now.
+Because that storage could be S3 later, the use cases never call it inside a transaction, and the worst that can go wrong is some content without a receipt.
+
+In the next part, we will build a dashboard with charts that shows where the money goes.
+
+See https://github.com/wimdeblauwe/blog-example-code/tree/part-8/spendleaf[spendleaf] on GitHub for the full sources of this part.
+
+If you have any questions or remarks, feel free to post a comment at https://github.com/wimdeblauwe/wimdeblauwe.com/discussions[GitHub discussions].
