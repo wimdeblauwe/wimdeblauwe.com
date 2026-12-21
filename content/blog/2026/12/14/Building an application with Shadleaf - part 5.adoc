@@ -802,7 +802,7 @@ On a normal page load, the expression is `null == true`, which is `false`.
 In this part, we made it possible to edit and delete expenses without leaving the list.
 The edit happens in a side sheet, and the delete shows a confirmation dialog first.
 
-In the next part, we will add users and roles with Spring Security: employees see their own expenses, and managers approve the expenses of their team.
+In the https://www.wimdeblauwe.com/blog/2026/12/21/building-an-application-with-shadleaf---part-6/[next part], we will add users and roles with Spring Security: employees see their own expenses, and managers approve the expenses of their team.
 
 See https://github.com/wimdeblauwe/blog-example-code/tree/part-5/spendleaf[spendleaf] on GitHub for the full sources of this part.
 
